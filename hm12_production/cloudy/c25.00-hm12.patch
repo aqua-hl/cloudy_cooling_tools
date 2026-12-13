@@ -1,0 +1,215 @@
+Local HM12 changes for the C25.00 release of Cloudy by Gary J. Ferland and others.
+This is a project-specific patch. The original license is in c25.00/license.txt.
+Run patch -p1 from a fresh c25.00/source directory before make.
+Save small cooling and heating fractions in scientific notation and recompute
+radiative recombination cooling after fixed-temperature iterations reset the coefficients.
+This keeps Cloudy's standard discrete recombination calculation for abundant species.
+
+--- a/cool_save.cpp
++++ b/cool_save.cpp
+@@ -1,7 +1,10 @@
+ /* This file is part of Cloudy and is copyright (C)1978-2025 by Gary J. Ferland and
+  * others.  For conditions of distribution and use see copyright notice in license.txt */
++// Modified for HM12 production. See hm12_production/README.md.
+ /*CoolSave save coolants */
+ #include "cddefines.h"
++#include <algorithm>
++#include <numeric>
+ #include "thermal.h"
+ #include "dynamics.h"
+ #include "radius.h"
+@@ -19,17 +22,14 @@
+ 	  ip, 
+ 	  is;
+ 
+-	int nFail;
+-
+-	double cset, 
+-		cool_total,
++	double cool_total,
+ 		heat_total;
+ 
+ 	DEBUG_ENTRY( "CoolSave()" );
+ 
+ 	/* cannot do one-time init since thermal.ncltot can change */
+ 	vector<long>index(thermal.ncltot);
+-	vector<realnum>csav(thermal.ncltot), 
++	vector<double>csav(thermal.ncltot), 
+ 		sgnsav(thermal.ncltot);
+ 
+ 	cool_total = thermal.ctot;
+@@ -55,11 +55,6 @@
+ 	}
+ #	endif
+ 
+-	/* cset will be weakest cooling to consider
+-	 * WeakHeatCool set with 'set weakheatcool' command
+-	 * default is 0.05 */
+-	cset = cool_total*save.WeakHeatCool;
+-
+ 	/* first find all strong lines, both + and - sign */
+ 	for( i=0; i < thermal.ncltot; i++ )
+ 	{
+@@ -70,8 +65,8 @@
+ 			continue;
+ 		}
+ 
+-		if( cool_total>SMALLFLOAT )
+-			csav[i] = (realnum)( safe_div( MAX2(thermal.cooling[i],thermal.heatnt[i]), cool_total, 0. ));
++		if( cool_total > 0. )
++			csav[i] = safe_div( MAX2(thermal.cooling[i],thermal.heatnt[i]), cool_total, 0. );
+ 		else
+ 			csav[i] = 0.;
+ 		/* save sign to remember if heating or cooling line */
+@@ -87,21 +82,10 @@
+ 
+ 	ip = thermal.ncltot;
+ 
+-	/* order strongest to weakest */
+-	/* now sort by decreasing importance */
+-	/*spsort netlib routine to sort array returning sorted indices */
+-	spsort(
+-		  /* input array to be sorted */
+-		  &csav[0], 
+-		  /* number of values in x */
+-		  ip, 
+-		  /* permutation output array */
+-		  &index[0], 
+-		  /* flag saying what to do - 1 sorts into increasing order, not changing
+-		   * the original routine */
+-		  -1, 
+-		  /* error condition, should be 0 */
+-		  &nFail);
++	// Sort by the double-precision magnitudes; retain the original order of ties.
++	std::iota(index.begin(), index.end(), 0L);
++	std::stable_sort(index.begin(), index.end(),
++		[&csav](long a, long b) { return csav[a] > csav[b]; });
+ 
+ 	/* warn if tcovergence failure occurred */
+ 	if( !conv.lgConvTemp )
+@@ -261,11 +245,11 @@
+ 		/* now print the coolants 
+ 		 * keep sign of coolant, for strong negative cooling 
+ 		 * order is ion, wavelength, fraction of total */
+-		for( is=0; is < ip; is++ )
+-		{
+-			if(is > 4 && (thermal.cooling[index[is]] < cset && thermal.heatnt[index[is]] < cset))
++		for( is=0; cool_total > 0. && is < ip; is++ )
++		{
++			if( is > 4 && csav[index[is]] < save.WeakHeatCool )
+ 				break;
+-			fprintf( io, "\t%s %.1f\t%.7f", 
++			fprintf( io, "\t%s %.1f\t%.9e", 
+ 					 thermal.chClntLab[index[is]], 
+ 					 thermal.collam[index[is]], 
+ 					 sign(csav[index[is]],sgnsav[index[is]]) );
+--- a/heat_save.cpp
++++ b/heat_save.cpp
+@@ -1,7 +1,10 @@
+ /* This file is part of Cloudy and is copyright (C)1978-2025 by Gary J. Ferland and
+  * others.  For conditions of distribution and use see copyright notice in license.txt */
++// Modified for HM12 production. See hm12_production/README.md.
+ /*SaveHeat save contributors to local heating, with save heat command, called by punch_do */
+ #include "cddefines.h"
++#include <algorithm>
++#include <numeric>
+ #include "thermal.h"
+ #include "radius.h"
+ #include "conv.h"
+@@ -19,7 +22,7 @@
+ {
+ 	DEBUG_ENTRY( "SaveHeat()" );
+ 
+-	vector<realnum>SaveVal(LIMELM*LIMELM, -FLT_MAX);
++	vector<double>SaveVal(LIMELM*LIMELM);
+ 	vector<long>ipsave(LIMELM*LIMELM, INT_MIN);
+ 	vector<long>jpsave(LIMELM*LIMELM, INT_MIN);
+ 	vector<long>ipOrdered(LIMELM*LIMELM);
+@@ -61,11 +64,11 @@
+ 			/* Skip advective heating */
+ 			if( i == 1 && j == 5 )
+ 				continue;
+-			if( safe_div( thermal.heating(i,j), heat_total, 0. ) > SMALLFLOAT )
++			if( heat_total > 0. && thermal.heating(i,j) > 0. )
+ 			{
+ 				ipsave[ipnt] = i;
+ 				jpsave[ipnt] = j;
+-				SaveVal[ipnt] = (realnum)( safe_div( thermal.heating(i,j), heat_total, 0. ) );
++				SaveVal[ipnt] = safe_div( thermal.heating(i,j), heat_total, 0. );
+ 				ipnt++;
+ 			}
+ 		}
+@@ -76,7 +79,7 @@
+ 	 * since they would not be counted in derivative correctly */
+ 	for( long i=0; i < thermal.ncltot; i++ )
+ 	{
+-		if( safe_div( thermal.heatnt[i], heat_total, 0. ) > save.WeakHeatCool )
++		if( heat_total > 0. && safe_div( thermal.heatnt[i], heat_total, 0. ) > save.WeakHeatCool )
+ 		{
+ 			realnum awl;
+ 			awl = thermal.collam[i];
+@@ -265,20 +268,9 @@
+ 		}
+ 	}
+ 
+-	/* now sort by decreasing importance */
+-	/*spsort netlib routine to sort array returning sorted indices */
+-	UNUSED int nFail;
+-	spsort(/* input array to be sorted */
+-		&SaveVal[0], 
+-		/* number of values in x */
+-		ipnt, 
+-		/* permutation output array */
+-		&ipOrdered[0], 
+-		/* flag saying what to do - 1 sorts into increasing order, not changing
+-		 * the original routine */
+-		-1, 
+-		/* error condition, should be 0 */
+-		&nFail);
++	std::iota(ipOrdered.begin(), ipOrdered.begin()+ipnt, 0L);
++	std::stable_sort(ipOrdered.begin(), ipOrdered.begin()+ipnt,
++		[&SaveVal](long a, long b) { return SaveVal[a] > SaveVal[b]; });
+ 
+ 	/*>>chng 06 jun 06, change start of save to give same info as cooling 
+ 	 * as per comment by Yumihiko Tsuzuki */
+@@ -296,9 +288,9 @@
+ 		i = ipsave[ip];
+ 		j = jpsave[ip];
+ 		ASSERT( i<LIMELM && j<LIMELM );
+-		if(k > 4 && safe_div( thermal.heating(i,j), heat_total, 0. ) < save.WeakHeatCool )
++		if( k > 4 && SaveVal[ip] < save.WeakHeatCool )
+ 			break;
+-		fprintf( io, "\t%s\t%.7f ", 
++		fprintf( io, "\t%s\t%.9e ", 
+ 			 chLabel[ip].c_str(), SaveVal[ip] );
+ 	}
+ 	fprintf( io, " \n" );
+@@ -320,7 +312,7 @@
+ 		long level = -1;
+ 		/* a line was a major heat source - identify it */
+ 		TransitionProxy t = FndLineHt(&level);
+-		if( safe_div( t.Coll().heat(), heat_total, 0. ) > 0.005 )
++		if( heat_total > 0. && safe_div( t.Coll().heat(), heat_total, 0. ) > 0.005 )
+ 		{
+ 			ASSERT( t.associated() );
+ 			double TauIn = t.Emis().TauIn();
+--- a/iso_cool.cpp
++++ b/iso_cool.cpp
+@@ -1,5 +1,6 @@
+ /* This file is part of Cloudy and is copyright (C)1978-2025 by Gary J. Ferland and
+  * others.  For conditions of distribution and use see copyright notice in license.txt */
++// Modified for HM12 production. See hm12_production/README.md.
+ /*iso_cool compute net cooling due to species in iso-sequences */
+ #include "cddefines.h"
+ #include "hydrogenic.h"
+@@ -771,8 +772,8 @@
+ {
+ 	DEBUG_ENTRY( "iso_rad_rec_cooling_discrete()" );
+ 	
+-	if( fp_equal( phycon.te, iso_ctrl.RRC_TeUsed[ipISO][nelem] ) && conv.nTotalIoniz )
+-		return;
++	// The stock early return for an unchanged temperature is removed: IterRestart zeroes
++	// RadRecCoolCoef without clearing RRC_TeUsed, which drops this cooling after iteration 1.
+ 
+ 	iso_ctrl.RRC_TeUsed[ipISO][nelem] = phycon.te;
+ 

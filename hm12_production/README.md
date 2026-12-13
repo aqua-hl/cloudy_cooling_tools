@@ -2,13 +2,45 @@
 
 The eight parameter files are ready for full production. The launcher runs the enriched and metal-free maps, checks their coordinates and calls [subtract_cooling_lite.pl](subtract_cooling_lite.pl) for each pair. It uses the [25 HM12 spectra](HM12_UVB) and [metal-free abundances](metal_free.dat) already in the repository.
 
+## Build Cloudy C25.00 on the cluster
+
+The clone includes a [project-specific patch](cloudy/c25.00-hm12.patch) for [Cloudy C25.00](https://data.nublado.org/cloudy_releases/c25/) and the [Cloudy license](cloudy/license.txt). The patch saves weak heating and cooling fractions in scientific notation and recomputes radiative recombination cooling after a fixed-temperature iteration resets the coefficients. It keeps Cloudy's discrete calculation for abundant species. The archive and executable stay outside Git.
+
+These commands assume the `hm12-production` branch is checked out in `~/cloudy_cooling_tools`. If you already extracted a fresh C25.00 release into `~/cloudy-hm12`, skip the download and extraction. The checksum below comes from the archive used in our tests.
+
+```sh
+cd "$HOME"
+wget -nc https://data.nublado.org/cloudy_releases/c25/c25.00.tar.gz
+echo '12a4fac7a29f888f56b37885df0067c92eae47a53c78060743e3c92140add5f3  c25.00.tar.gz' | sha256sum -c - &&
+    mkdir cloudy-hm12 &&
+    tar -xzf c25.00.tar.gz -C cloudy-hm12
+```
+
+On an allocated node with a C++17 compiler, GNU Make, Perl and GNU patch, apply the patch once to the unmodified source. The dry run checks all three files before editing them. `NATIVE=` disables the Makefile's CPU-specific tuning for clusters with different processor models.
+
+```sh
+HM12_PATCH="$HOME/cloudy_cooling_tools/hm12_production/cloudy/c25.00-hm12.patch"
+cd "$HOME/cloudy-hm12/c25.00/source" &&
+    patch --dry-run -p1 < "$HM12_PATCH" &&
+    patch -p1 < "$HM12_PATCH" &&
+    make -j"${SLURM_CPUS_PER_TASK:-1}" NATIVE=
+```
+
+Keep the extracted directory tree in place so Cloudy can find its data. After the build succeeds, check that the log ends with `Cloudy exited OK`. Then run the HM12 smoke test below to check the physics and the saved fractions.
+
+```sh
+export CLOUDY_EXE="$HOME/cloudy-hm12/c25.00/source/cloudy.exe"
+printf 'test\n' | "$CLOUDY_EXE" > "$HOME/cloudy-hm12/cloudy-test.log" 2>&1
+tail -n 5 "$HOME/cloudy-hm12/cloudy-test.log"
+```
+
 ## Run on a compute node
 
 Use a normal Git clone with its relative symbolic links intact. From this directory, point `CLOUDY_EXE` at your separately installed Cloudy executable. Perl and Python 3.8+ with the standard library are sufficient. Choose a scratch filesystem with room for the raw Cloudy saves.
 
 ```sh
-cd cloudy_cooling_tools/hm12_production
-export CLOUDY_EXE=/path/to/cloudy.exe
+cd "$HOME/cloudy_cooling_tools/hm12_production"
+export CLOUDY_EXE="$HOME/cloudy-hm12/c25.00/source/cloudy.exe"
 export HM12_OUT=/path/to/cluster/scratch/hm12
 python3 run.py all --smoke --out "$HM12_OUT"
 ```

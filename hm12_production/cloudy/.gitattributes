@@ -1,0 +1,3 @@
+# Keep the original Cloudy source context and license byte-for-byte.
+c25.00-hm12.patch -text -whitespace
+license.txt -text -whitespace
