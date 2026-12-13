@@ -1,5 +1,11 @@
 #! /usr/bin/perl
 
+use Cwd qw(abs_path);
+use File::Basename qw(basename dirname);
+use File::Temp qw(tempdir);
+use Scalar::Util qw(looks_like_number);
+use POSIX qw(isfinite);
+
 $debug = 0;
 
 # autoflush STDOUT
@@ -22,79 +28,96 @@ unless (($largeRunFile) && ($smallRunFile) && ($newRunFile)) {
 "
 }
 
-$largeRunFile =~ /(\S+\/)/g;
 $largePrefix = $largeRunFile;
 $largePrefix =~ s/\.run$//;
-$smallRunFile =~ /(\S+\/)/g;
 $smallPrefix = $smallRunFile;
 $smallPrefix =~ s/\.run$//;
-
-$newRunFile =~ /(\S+\/)/g;
-$newBaseDir = $1;
 $newPrefix = $newRunFile;
 $newPrefix =~ s/\.run$//;
-$newShortPrefix = $newRunFile;
-$newShortPrefix =~ /$newBaseDir(.+)\./g;
-$newShortPrefix = $1;
+$newShortPrefix = basename($newPrefix);
+$newBaseDir = dirname($newRunFile) . "/";
+mkdir $newBaseDir or die "Could not create $newBaseDir: $!\n" unless -d $newBaseDir;
 
-mkdir $newBaseDir unless (-d $newBaseDir);
+&getMapValues($largeRunFile,\@largeHeaderLines,\%largeRunStorage,\@largeLoopVars);
+&getMapValues($smallRunFile,\@smallHeaderLines,\%smallRunStorage,\@smallLoopVars);
 
-&getMapValues($largeRunFile,\@largeHeaderLines,\%largeRunStorage,\@largeLoopVars,\%largeLoopVarValues);
-&getMapValues($smallRunFile,\@smallHeaderLines,\%smallRunStorage,\@smallLoopVars,\%smallLoopVarValues);
+my %lookup;
+foreach my $map (keys %smallRunStorage) {
+    my $key = coordinateKey($smallRunStorage{$map}{loopVars}, \@smallLoopVars);
+    die "Duplicate metal-free coordinates in $smallRunFile: $key\n" if exists $lookup{$key};
+    $lookup{$key} = $map;
+}
 
-&createReverseLookup(\%smallRunStorage,\@smallLoopVars,\%lookupTable);
+# Keep partial calculations out of the published result, including on a rerun.
+my $stage = tempdir(".subtract-XXXXXX", DIR => $newBaseDir, CLEANUP => 1);
+my $stagedPrefix = "$stage/$newShortPrefix";
+&subtract(\%largeRunStorage,\@smallLoopVars,\%lookup);
+&writeRunFile(\@largeHeaderLines, "$stage/manifest");
 
-&writeRunFile(\@largeHeaderLines);
-&subtract(\%largeRunStorage,\%smallRunStorage,\@smallLoopVars,\%lookupTable);
+foreach my $path ($newRunFile, map { "${newPrefix}_run$_.dat" } keys %largeRunStorage) {
+    die "Output path is not a regular file: $path\n" if -e $path && !-f $path;
+}
+if (-e $newRunFile) {
+    my $dest = abs_path($newRunFile);
+    die "Output manifest would replace an input manifest: $dest\n"
+        if $dest eq abs_path($largeRunFile) || $dest eq abs_path($smallRunFile);
+    rename($newRunFile, "$stage/previous.run") or die "Could not replace $newRunFile: $!\n";
+}
+foreach my $map (keys %largeRunStorage) {
+    my $suffix = "_run$map.dat";
+    rename("$stagedPrefix$suffix", "$newPrefix$suffix") or die "Could not publish $newPrefix$suffix: $!\n";
+}
+rename("$stage/manifest", $newRunFile) or die "Could not publish $newRunFile: $!\n";
+
+sub coordinateKey {
+    my ($values, $names) = @_;
+    my @coordinates;
+    foreach my $name (@$names) {
+        die "Missing coordinate $name in enriched or metal-free manifest.\n" unless exists $$values{$name};
+        my $value = $$values{$name};
+        push @coordinates, finiteNumber($value) ? sprintf("%.17g", 0 + $value) : $value;
+    }
+    return join "\t", @coordinates;
+}
 
 sub writeRunFile {
-  my ($headerPtr) = @_;
+  my ($headerPtr, $path) = @_;
 
   print "Writing run file: $newRunFile.\n";
 
-  open (OUT,">$newRunFile");
+  open (OUT, ">", $path) or die "Could not create $path: $!\n";
   foreach $line (@$headerPtr) {
     if ($line =~ /^\# Run started/) {
-      print OUT "# Subtraction started " . scalar (localtime) . "\n";
-      print OUT $line ."\n";
+      print OUT "# Subtraction started " . scalar (localtime) . "\n" or die "Could not write $path: $!\n";
+      print OUT $line ."\n" or die "Could not write $path: $!\n";
     }
 	elsif ($line =~ /^\# outputFilePrefix/) {
-	  print OUT "# outputFilePrefix = $newShortPrefix\n";
+	  print OUT "# outputFilePrefix = $newShortPrefix\n" or die "Could not write $path: $!\n";
 	}
     elsif ($line =~ /^\# outputDir/) {
-      print OUT "# outputDir = $newBaseDir\n";
+      print OUT "# outputDir = $newBaseDir\n" or die "Could not write $path: $!\n";
     }
     else {
-      print OUT $line . "\n";
+      print OUT $line . "\n" or die "Could not write $path: $!\n";
     }
   }
-  close (OUT);
+  close (OUT) or die "Could not finish $path: $!\n";
 }
 
 sub subtract {
-    my ($largeRunPtr,$smallRunPtr,$smallLoopVarsPtr,$lookupPtr) = @_;
+    my ($largeRunPtr,$smallLoopVarsPtr,$lookupPtr) = @_;
 
     my @largeMaps = sort {$a <=> $b} (keys %$largeRunPtr);
 
-    my $lookup;
-    my $par;
-    my $match;
     my $startTime = time;
     my $timeElapsed, $timeLeft, $speed;
     my $totalMaps = scalar @largeMaps;
     my $output;
 
     foreach $largeMap (@largeMaps) {
-	$lookup = $lookupPtr;
-	for (my $q = 0;$q < @$smallLoopVarsPtr;$q++) {
-	    $par = $$largeRunPtr{$largeMap}{loopVars}{$$smallLoopVarsPtr[$q]};
-	    if ($q < (@$smallLoopVarsPtr-1)) {
-		$lookup = \%{$$lookup{$par}};
-	    }
-	    else {
-		$match = $$lookup{$par};
-	    }
-	}
+        my $key = coordinateKey($$largeRunPtr{$largeMap}{loopVars}, $smallLoopVarsPtr);
+        die "No metal-free match for enriched map $largeMap at coordinates $key.\n" unless exists $$lookupPtr{$key};
+        my $match = $$lookupPtr{$key};
 	$timeElapsed = time - $startTime;
 	if ($timeElapsed > 0) {
 	  $speed = $largeMap / $timeElapsed;
@@ -140,17 +163,17 @@ sub subtractMap {
     my $heatingFile = sprintf "%s_run%d.heating", $largePrefix, $largeMap;
     my $mapFile = sprintf "%s_run%d.dat", $largePrefix, $largeMap;
 
-    &readComponentFile($heatingFile,undef,\@largeHeatingUnscaled,undef,\@largeHeatingComponents);
-    &readComponentFile($coolingFile,undef,undef,\@largeCoolingUnscaled,\@largeCoolingComponents);
     &readMap($mapFile,\@largeHeader,\@largeTe,\@largeHeating,\@largeCooling,\@largeMMW);
+    &readComponentFile($heatingFile,\@largeTe,\@largeHeatingUnscaled,undef,\@largeHeatingComponents);
+    &readComponentFile($coolingFile,\@largeTe,undef,\@largeCoolingUnscaled,\@largeCoolingComponents);
 
     $coolingFile = sprintf "%s_run%d.cooling", $smallPrefix, $smallMap;
     $heatingFile = sprintf "%s_run%d.heating", $smallPrefix, $smallMap;
     $mapFile = sprintf "%s_run%d.dat", $smallPrefix, $smallMap;
 
-    &readComponentFile($heatingFile,undef,undef,undef,\@smallHeatingComponents);
-    &readComponentFile($coolingFile,undef,undef,undef,\@smallCoolingComponents);
     &readMap($mapFile,\@smallHeader,\@smallTe,\@smallHeating,\@smallCooling,\@smallMMW);
+    &readComponentFile($heatingFile,\@smallTe,undef,undef,\@smallHeatingComponents);
+    &readComponentFile($coolingFile,\@smallTe,undef,undef,\@smallCoolingComponents);
 
     &subtractComponents('heating',\@largeHeating,\@largeHeatingUnscaled,\@largeHeatingComponents,\@smallHeatingComponents,\@largeTe,\@smallTe,\@subHeating);
     &subtractComponents('cooling',\@largeCooling,\@largeCoolingUnscaled,\@largeCoolingComponents,\@smallCoolingComponents,\@largeTe,\@smallTe,\@subCooling);
@@ -167,19 +190,19 @@ sub subtractMap {
 sub writeMap {
   my ($map,$headerPtr,$tePtr,$heatingPtr,$coolingPtr,$mmwPtr) = @_;
 
-  my $mapFile = sprintf "%s_run%d.dat", $newPrefix, $map;
+  my $mapFile = sprintf "%s_run%d.dat", $stagedPrefix, $map;
 
   printDebug(8,"Writing map: $mapFile.\n");
 
-  open (OUT,">$mapFile");
-  print OUT "# " . scalar (localtime) . "\n";
-  print OUT "#\n";
-  print OUT "# Subtracted Cooling Map\n";
-  print OUT @$headerPtr;
+  open (OUT, ">", $mapFile) or die "Could not create $mapFile: $!\n";
+  print OUT "# " . scalar (localtime) . "\n" or die "Could not write $mapFile: $!\n";
+  print OUT "#\n" or die "Could not write $mapFile: $!\n";
+  print OUT "# Subtracted Cooling Map\n" or die "Could not write $mapFile: $!\n";
+  print OUT @$headerPtr or die "Could not write $mapFile: $!\n";
   for (my $q = 0;$q < @$tePtr;$q++) {
-    printf OUT "%.6e\t%.6e\t%.6e\t%.6f\n",$$tePtr[$q],$$heatingPtr[$q],$$coolingPtr[$q],$$mmwPtr[$q];
+    printf OUT "%.6e\t%.6e\t%.6e\t%.6f\n",$$tePtr[$q],$$heatingPtr[$q],$$coolingPtr[$q],$$mmwPtr[$q] or die "Could not write $mapFile: $!\n";
   }
-  close (OUT);
+  close (OUT) or die "Could not finish $mapFile: $!\n";
 }
 
 sub subtractValues {
@@ -203,16 +226,16 @@ sub subtractValues {
 	      printDebug(9,"Switching offset for this map to $smallOffset.\n");
 	  }
 	  else {
-	      next TE;
+	      die "Missing matching metal-free temperature $$largeTe[$q] for $field.\n";
 	  }
 
       }
 
       printDebug(10,"Te: $$largeTe[$q]\n");
-      $$subPointer[$q] = $$largeValuePtr[$q] - $$smallValuePtr[$q];
+      $$subPointer[$q] = $$largeValuePtr[$q] - $$smallValuePtr[$q+$smallOffset];
 
       printDebug(10,"\tLarge value: $$largeValuePtr[$q]\t");
-      printDebug(10,"\tSmall value: $$smallValuePtr[$q]\n");
+      printDebug(10,"\tSmall value: $$smallValuePtr[$q+$smallOffset]\n");
 
       printDebug(9,"Te: $$largeTe[$q], $field: $$subPointer[$q]\n");
 
@@ -243,13 +266,21 @@ sub subtractComponents {
 	      printDebug(9,"Switching offset for this map to $smallOffset.\n");
 	  }
 	  else {
-	      next TE;
+	      die "Missing matching metal-free temperature $$largeTe[$q] for $field.\n";
 	  }
 
       }
 
       printDebug(10,"Te: $$largeTe[$q]\n");
-      $scalingFactor = $$largeValuePtr[$q] / $$largeValueUnscaledPtr[$q];
+      my $rawTotal = $$largeValueUnscaledPtr[$q];
+      die "Missing $field total for T=$$largeTe[$q].\n" unless defined $rawTotal;
+      if ($rawTotal == 0) {
+          die "Normalized $field is nonzero but the raw total is zero for T=$$largeTe[$q].\n"
+              if $$largeValuePtr[$q] != 0;
+          $$subPointer[$q] = 0;
+          next TE;
+      }
+      $scalingFactor = $$largeValuePtr[$q] / $rawTotal;
       printDebug(10,sprintf "Scaling factor: %e.\n",$scalingFactor);
       $$subPointer[$q] = 0.0;
 
@@ -283,97 +314,30 @@ sub subtractComponents {
   }
 }
 
-sub createReverseLookup {
-    my ($storagePtr,$loopVarsPtr,$lookupPtr) = @_;
-
-    %$lookupPtr = ();
-
-    my @maps = (sort {$a <=> $b} (keys %$storagePtr));
-    my $lookup;
-    my $par;
-
-    foreach $map (@maps) {
- 	printf "Creating reverse lookup table: %d/%d.\r",$map,(scalar @maps);	
-	$lookup = $lookupPtr;
- 	for (my $q = 0;$q < @$loopVarsPtr;$q++) {
-	    $par = $$storagePtr{$map}{loopVars}{$$loopVarsPtr[$q]};
-	    if ($q < (@$loopVarsPtr - 1)) {
-		unless ($$lookup{$par}) {
-		    %{$$lookup{$par}} = ();
-		}
-		$lookup = \%{$$lookup{$par}};
-	    }
- 	    else {
- 		$$lookup{$par} = $map;
- 	    }
- 	}
-    }
-    print "\n";
-}
-
-
 sub getMapValues {
-    my ($runFile,$headerLinesPtr,$storagePtr,$loopVarsPtr,$loopVarValuesPtr) = @_;
-
-    my $allCoolingComponentPtr,$allHeatingComponentPtr;
-
+    my ($runFile,$headerLinesPtr,$storagePtr,$loopVarsPtr) = @_;
     print "Loading grid data: $runFile\n";
-
-    $runFile =~ /(\S+\/)/g;
-    my $runBaseDir = $1;
-
-    my @otherLines = ();
-    my $mapDir;
-    my $mapPrefix;
-
-    open (IN, "<$runFile") or die "Couldn't open $runFile.\n";
-    while (my $line = <IN>) {
-	chomp $line;
-	if ($line =~ /^\#run/) {
-	    (undef,@{$loopVarsPtr}) = split /\t/,$line;
-	    push @$headerLinesPtr,$line;
-	}
-	elsif ($line =~ /^\# outputFilePrefix/) {
-	    (undef,$mapPrefix) = split / = /,$line;
-	    push @$headerLinesPtr,$line;
-	}
-	elsif ($line =~ /^\# outputDir/) {
-	    (undef,$mapDir) = split / = /,$line;
-	    push @$headerLinesPtr,$line;
-	}
-	elsif ($line != /^\#/) {
-	    push @$headerLinesPtr,$line;
-	    my @lineStuff = split /\t/,$line;
-	    my $run = $lineStuff[0];
-	    for (my $q = 1;$q < @lineStuff;$q++) {
-		$$storagePtr{$run}{loopVars}{$$loopVarsPtr[$q-1]} = $lineStuff[$q];
-	    }
-	}
-	else {
-	    push @otherLines,$line;
-	    push @$headerLinesPtr,$line;
-	}
+    open (my $fh, "<", $runFile) or die "Couldn't open $runFile: $!\n";
+    my $seenHeader = 0;
+    while (my $line = <$fh>) {
+        chomp $line;
+        push @$headerLinesPtr, $line;
+        if ($line =~ /^#run(?:\t|$)/) {
+            (undef, @$loopVarsPtr) = split /\t/, $line;
+            $seenHeader = 1;
+        }
+        elsif ($line =~ /\S/ && $line !~ /^\s*#/) {
+            my ($map, @values) = split /\t/, $line;
+            die "Invalid map row in $runFile: $line\n"
+                unless $seenHeader && $map =~ /^\d+$/ && @values == @$loopVarsPtr && !grep { !length($_) } @values;
+            die "Duplicate map $map in $runFile.\n" if exists $$storagePtr{$map};
+            my %coordinates;
+            @coordinates{@$loopVarsPtr} = @values;
+            $$storagePtr{$map}{loopVars} = \%coordinates;
+        }
     }
-    close (IN);
-
-    my %checkVars;
-    foreach $loopVar (@{$loopVarsPtr}) {
-	$checkVars{$loopVar} = 1;
-    }
-    foreach $otherLine (@otherLines) {
-      CHECK: foreach $loopVar (@{$loopVarsPtr}) {
-	  if ($checkVars{$loopVar}) {
-	      my $copy = $loopVar;
-	      $copy =~ s/(\W)/\\$1/g; # it wasn't matching vars like "metals * log"
-	      if ($otherLine =~ /^\# $copy\:/) {
-		  $otherLine =~ s/^\# $copy\: //;
-		  @{$$loopVarValuesPtr{$loopVar}} = split " ",$otherLine;
-		  $checkVars{$loopVar} = 0;
-		  last CHECK;
-	      }
-	  }
-      }
-    }
+    close $fh;
+    die "No map rows in $runFile.\n" unless keys %$storagePtr;
 }
 
 sub assignMatches {
@@ -420,46 +384,83 @@ sub assignMatches {
     }
 }
 
-sub readComponentFile {
-    my ($mapFile,$tePtr,$heatingPtr,$coolingPtr,$componentPtr) = @_;
+sub finiteNumber {
+    my ($value) = @_;
+    return defined($value) && looks_like_number($value) && isfinite($value);
+}
 
-    my @lines = ();
+sub readComponentFile {
+    my ($mapFile,$mapTemperatures,$heatingPtr,$coolingPtr,$componentPtr) = @_;
+    my @lines;
+    my $fractionTotalColumn;
 
     open (MAP,"<$mapFile") or die "Couldn't open $mapFile.\n";
-    while (my $line  = <MAP>) {
-	$line =~ s/^\s//;
-	if ($line =~ /^\D/) {
-	}
-	else {
-	    chomp $line;
-	    push @lines, $line;
-	}
+    while (my $line = <MAP>) {
+        $line =~ s/^\s+//;
+        # Stock Cloudy reports component fractions after an advective column.
+        # Historical four-column saves used absolute rates.
+        if ($line =~ /^#depth[^\t]*\tTemp[^\t]*\tHtot[^\t]*\tCtot[^\t]*\tAdve [^\t]*\t(heat|cool) fracs\s*$/i) {
+            $fractionTotalColumn = lc($1) eq 'heat' ? 2 : 3;
+        }
+        next unless $line =~ /^[+-]?(?:\d|\.\d|nan\b|inf(?:inity)?\b)/i;
+        chomp $line;
+        push @lines, $line;
     }
     close (MAP);
 
-    # get only last iteration for each temperature
-  LINE: for (my $q = 0;$q < @lines;$q++) {
-      my @onLine = split /\t/, $lines[$q];
-      if ($q < @lines - 1) {
-	  my @onNextLine = split /\t/, $lines[$q+1];
-	  if ($onLine[1] == $onNextLine[1]) {
-	      next LINE;
-	  }
-      }
-      shift @onLine;
-      push @$tePtr, shift @onLine;
-      push @$heatingPtr, shift @onLine;
-      push @$coolingPtr, shift @onLine;
+    die "No component rows in $mapFile.\n" unless @lines;
+    my $row = 0;
+    # Get the last iteration at each temperature.
+    for (my $q = 0; $q < @lines; $q++) {
+        my @fields = split /\t/, $lines[$q];
+        my $fixedColumns = defined($fractionTotalColumn) ? 5 : 4;
+        die "Invalid numerical columns in $mapFile.\n"
+            if @fields < $fixedColumns || grep { !finiteNumber($_) } @fields[0 .. $fixedColumns-1];
+        if ($q < $#lines) {
+            my @nextFields = split /\t/, $lines[$q+1];
+            next if $fields[1] == $nextFields[1];
+        }
+        my (undef, $temperature, $heating, $cooling) = @fields;
+        if (defined $fractionTotalColumn) {
+            # Cloudy saves temperatures to five significant digits.
+            my $expected = $$mapTemperatures[$row];
+            die "Unexpected component temperature $temperature at row " . ($row+1) . " of $mapFile.\n"
+                unless defined($expected) && abs($temperature-$expected) <= 5.1e-5 * abs($expected);
+        }
+        $row++;
+        push @$heatingPtr, $heating;
+        push @$coolingPtr, $cooling;
 
-      my %theseComponents = ();
-
-      while (my $component = shift @onLine) {
-	  my $strength = shift @onLine;
-	  $theseComponents{$component} = $strength;
-      }
-      push @$componentPtr, \%theseComponents;
-
-  }
+        my %components;
+        if (defined $fractionTotalColumn) {
+            my $total = $fields[$fractionTotalColumn];
+            die "Invalid total or incomplete component pairs in $mapFile at T=$temperature.\n"
+                unless (@fields - 5) % 2 == 0;
+            my $resolved = 0;
+            for (my $i = 5; $i < @fields; $i += 2) {
+                my ($label, $fraction) = @fields[$i, $i+1];
+                $label =~ s/^\s+|\s+$//g;
+                die "Invalid component in $mapFile at T=$temperature.\n"
+                    unless length($label) && finiteNumber($fraction);
+                $resolved = 1 if $fraction > 0;
+                $components{$label} += $fraction * $total;
+            }
+            die "Positive total with no resolved positive component fractions in $mapFile at T=$temperature.\n"
+                if $total > 0 && !$resolved;
+        }
+        else {
+            splice @fields, 0, 4;
+            while (my $component = shift @fields) {
+                my $strength = shift @fields;
+                die "Invalid component strength in $mapFile at T=$temperature.\n"
+                    unless finiteNumber($strength);
+                $components{$component} = $strength;
+            }
+        }
+        push @$componentPtr, \%components;
+    }
+    die "Component and map temperature counts differ for $mapFile.\n"
+        if defined($fractionTotalColumn) && $row != @$mapTemperatures;
 }
 
 sub readMap {
@@ -472,7 +473,10 @@ sub readMap {
 	}
 	else {
 	    chomp $line;
+            next unless $line =~ /\S/;
 	    my @onLine = split /\t/,$line;
+            die "Invalid numerical row in $mapFile: $line\n"
+                if @onLine < 4 || grep { !finiteNumber($_) } @onLine[0..3];
             unless (($onLine[1] == 0) && ($onLine[2] == 0) && ($onLine[3] == 0)) {
                 push @$tePtr, $onLine[0];
                 push @$heatingPtr, $onLine[1];
