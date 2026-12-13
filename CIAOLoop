@@ -10,7 +10,10 @@
 #####################################################################
 
 use strict;
+use Cwd qw(getcwd);
+use POSIX qw(isfinite);
 use File::Glob;
+use File::Spec;
 
 # autoflush STDOUT
 $| = 1;
@@ -116,9 +119,12 @@ my $currentRunIndex = 1;
 # Parallel on/off flag
 my $parallel = 0;
 
-# Array of PIDs for active children
-# If we don't wait for them to finish, they'll become zombies.
-my @pids = ();
+# Active worker PIDs, their slots, and the map rows to record after completion.
+my %workers;
+my %finishedRows;
+my %previousRows;
+my $nextRunFileIndex;
+my $failedMaps = 0;
 
 # User login (for remote login)
 my $login = getlogin() || (getpwuid($<))[0];
@@ -135,9 +141,6 @@ my @machines = ();
 
 # List of machines available for use
 my @machinesAvailable = ();
-
-# List of machines currently unvailable (because they're already running Cloudy)
-my @machinesUnavailable = ();
 
 # When child spawns to run Cloudy, this variable tells it which machine to run on
 my $myMachine = "";
@@ -321,7 +324,7 @@ while (my $arg = shift @ARGV) {
     }
 
   # restart an incomplete run
-    if ($arg =~ /^-rx$/) {
+    elsif ($arg =~ /^-rx$/) {
 	$resume = 1;
     }
 
@@ -390,15 +393,49 @@ if ($multiParts) {
 
 print "Run started at " . scalar (localtime) . "\n";
 
-# restarting an incomplete run
-# find where the run left off
-if ($restart) {
+# The cooling manifest records the complete temperature axis at output precision.
+&coolingMapModeInitialize() if $cloudyRunMode == 1;
+
+# Cooling maps may finish in a different order from their run indices.
+# On a restart, verify each existing map against its temperature grid.
+my $resumeCooling = ($cloudyRunMode == 1 && ($restart || $resume));
+$nextRunFileIndex = $multiParts ? $multiPartStartIndex : $currentRunIndex;
+if ($resumeCooling) {
+    # Compare the old and new headers before reusing any map. Retain the
+    # old manifest if this parameter file describes a different grid.
+    my $newRunFile = "$runFile.resume.$$";
+    &writeRunFileHeader($newRunFile);
+    if (-e $runFile) {
+        my $newHeader = &readRunHeader($newRunFile);
+        my $oldHeader = &readRunHeader($runFile, \%previousRows);
+        # Legacy manifests predate the cooling controls record. They cannot
+        # establish the original normalization and storage options.
+        unless ($oldHeader =~ /^# Cooling map controls:/m) {
+            $newHeader =~ s/^# Cooling map controls:.*\n//m;
+            %previousRows = ();
+        }
+        $newHeader =~ s/^# Cooling map temperatures:.*\n//m
+            unless $oldHeader =~ /^# Cooling map temperatures:/m;
+        unless ($oldHeader =~ /^# Cooling map MMW:/m) {
+            $newHeader =~ s/^# Cooling map MMW:.*\n//m;
+            %previousRows = ();
+        }
+        if ($newHeader ne $oldHeader) {
+            unlink $newRunFile;
+            die "Cannot resume: current parameters differ from the header of $runFile.\n";
+        }
+    }
+    else {
+        # No existing manifest establishes the provenance of any map here.
+        $resumeCooling = 0;
+    }
+    rename $newRunFile, $runFile or die "Could not replace $runFile: $!\n";
+}
+elsif ($restart) {
     &findRestartIndex($runFile);
+    $nextRunFileIndex = $restartIndex + 1 if $nextRunFileIndex <= $restartIndex;
     print "Restarting run from index $restartIndex.\n";
 }
-
-# beginning a new run
-# write the header to the run file
 else {
     &writeRunFileHeader($runFile);
 }
@@ -406,10 +443,11 @@ else {
 # if this is a parallel job, get machines from machine file
 if ($parallel) {
     &getMachines($machineFile);
+    die "No worker slots available.\n" unless @machinesAvailable;
 }
 
 # initialize run mode if necessary
-$initializeMode[$cloudyRunMode]->() if (ref($initializeMode[$cloudyRunMode]) eq 'CODE');
+$initializeMode[$cloudyRunMode]->() if ($cloudyRunMode != 1 && ref($initializeMode[$cloudyRunMode]) eq 'CODE');
 
 # if loop commands were given, start recursive looping over commands
 if (@loopCommands) {
@@ -420,32 +458,9 @@ else {
     &runCloudyMode();
 }
 
-# if running in parallel, wait for children to finish before exiting
-while (@machinesUnavailable) {
-    my @machineListTemp = ();
-    while (my $machineRunning = shift @machinesUnavailable) {
-	# children communicate that they're done by deleting their .mach file
-	my $runningMachineFile;
-	if ($multiParts) {
-	    $runningMachineFile = $outputDir . $outputFilePrefix . 
-		".part" . $thisMultiPart . "_" . $totalMultiParts . 
-		"_" . $machineRunning . ".mach";
-	}
-	else {
-	    $runningMachineFile = $outputDir . $outputFilePrefix . "_" . $machineRunning . ".mach";
-	}
-
-	if  (-e $runningMachineFile) {
-	    push @machineListTemp,$machineRunning;
-	}
-	else {
-	    push @machinesAvailable,$machineRunning;
-	}
-
-    }
-    @machinesUnavailable = @machineListTemp;
-    sleep 10 if (@machinesUnavailable);
-}
+# Reap all workers, including those active when another worker failed.
+&waitForWorker() while %workers;
+die "$failedMaps map(s) failed. See the preceding diagnostics.\n" if $failedMaps;
 
 # The End
 print "Run completed successfully at " . scalar (localtime) . "\n";
@@ -1086,6 +1101,13 @@ sub writeRunFileHeader {
     print RUN "# outputFilePrefix = $outputFilePrefix\n";
     print RUN "# outputDir = $outputDir\n";
     print RUN "#\n";
+    if ($cloudyRunMode == 1) {
+        print RUN "# Cooling map temperatures: ",
+            join(" ", map { sprintf('%.*e', $temperaturePrecision, $_) } @coolingMapTemperatures), "\n";
+        print RUN "# Cooling map MMW: ion fractions normalized at printed precision\n";
+        print RUN "# Cooling map controls: scale=$coolingScaleFactor jeans=$coolingMapUseJeansLength ",
+            "maxJeans=$coolingMapMaximumJeansLength save=$saveCloudyOutputFiles minimum=$saveMinimumOutputFiles executable=$cloudyExe\n";
+    }
     print RUN "# Commands to be executed everytime:\n";
     foreach my $command (@constantCommands) {
 	if (ref($command) eq 'CODE') {
@@ -1131,12 +1153,27 @@ sub writeRunFileHeader {
     print RUN "#\n";
     print RUN $runFileHeader;
     close (RUN);
-    unlink $runFileHeader;
+
 }
 
 #####################################################################
 ######################## findRestartIndex ###########################
 # read through run file, find place where run was interrupted
+
+sub readRunHeader {
+    my ($path, $rows) = @_;
+    open my $file, '<', $path or die "Cannot read $path: $!\n";
+    my $header = '';
+    while (my $line = <$file>) {
+        if ($line =~ /^#/) {
+            $header .= $line unless $line =~ /^# Run started /;
+        }
+        elsif ($rows && $line =~ /^(\d+)\t(.*\n)$/) {
+            $rows->{$1} = $2;
+        }
+    }
+    return $header;
+}
 
 sub findRestartIndex {
     my ($runFile) = @_;
@@ -1434,6 +1471,12 @@ sub processCommands {
 # create input file for Cloudy using array from commands
 # run Cloudy with input file created, writing output to output file
 
+sub shell_quote {
+    my ($value) = @_;
+    $value =~ s/'/'\\''/g;
+    return "'$value'";
+}
+
 sub runCloudy {
     my ($inputFile,$outputFile,@commands) = @_;
 
@@ -1442,27 +1485,36 @@ sub runCloudy {
       return (0, ());
     }
 
+    my $invocation = shell_quote($cloudyExe);
+    if ($cloudyRunMode == 1 && length $outputDir) {
+        # C25 requires local names for save files. Launch in the output
+        # directory, but keep resolving input spectra from the caller's cwd.
+        my @search = map {
+            $_ eq '+' ? (getcwd(), '+') : File::Spec->rel2abs($_)
+        } split /:/, ($ENV{CLOUDY_DATA_PATH} || '+');
+        $invocation = 'cd ' . shell_quote(File::Spec->rel2abs($outputDir)) .
+            ' && exec env ' . shell_quote('CLOUDY_DATA_PATH=' . join(':', @search)) .
+            ' ' . shell_quote(File::Spec->rel2abs($cloudyExe));
+        my $model = $outputFilePrefix . '_run' . $currentRunIndex;
+        foreach my $command (@commands) {
+            next unless defined $command && $command =~ /^\s*(?:punch|save)\b/i;
+            $command =~ s/"\Q$outputDir$model\E/"$model/;
+        }
+    }
+
     open (INPUT, ">$inputFile") or die "Could not open $inputFile for writing.\n";
     foreach my $command (@commands) {
 	print INPUT $command;
     }
     close (INPUT);
 
-    # if running in parallel, call Cloudy remotely
-    if ($parallel) {
-	if ($myMachine eq '(local)') {
-	    system("$cloudyExe < $inputFile > $outputFile");
-	}
-	else {
-	    system("$remoteLogin $myMachine $cloudyExe < $inputFile > $outputFile");
-	}
+    if ($parallel && $myMachine ne '(local)') {
+        $invocation = "$remoteLogin " . shell_quote($myMachine) . ' ' . shell_quote($invocation);
     }
-    else {
-	system("$cloudyExe < $inputFile > $outputFile");
-    }
+    my $status = system("($invocation) < " . shell_quote($inputFile) . ' > ' . shell_quote($outputFile));
 
     # check for warnings or a crash
-    my (@results) = &checkForCrash($outputFile);
+    my (@results) = &checkForCrash($outputFile, $status);
 
     return @results;
 }
@@ -1472,162 +1524,120 @@ sub runCloudy {
 # call specific Cloudy mode subroutine
 # all the machinery for running in parallel is in here
 
+# Keep the run file in grid order even when workers finish out of order.
+sub recordFinishedRun {
+    my ($index, $line) = @_;
+    return if $index < $nextRunFileIndex;
+    $finishedRows{$index} = $line;
+    return unless exists $finishedRows{$nextRunFileIndex};
+    open my $file, '>>', $runFile or die "Cannot append to $runFile: $!\n";
+    while (exists $finishedRows{$nextRunFileIndex}) {
+        print {$file} "$nextRunFileIndex\t", delete $finishedRows{$nextRunFileIndex};
+        ++$nextRunFileIndex;
+    }
+    close $file or die "Cannot finish writing $runFile: $!\n";
+}
+
+# A cooling table can survive an interruption with only a header, a partial
+# final row, or zero placeholders for failed Cloudy calculations.
+sub finiteNumber {
+    my ($value) = @_;
+    return defined($value) && $value =~ /^\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\s*$/
+        && isfinite(0 + $value);
+}
+
+sub coolingMapComplete {
+    my ($index, $path) = @_;
+    $path //= "${outputDir}${outputFilePrefix}_run${index}.dat";
+    return 0 unless -f $path;
+    open my $file, '<', $path or die "Cannot read $path: $!\n";
+    my $row = 0;
+    while (my $line = <$file>) {
+        next if $line =~ /^#/;
+        return 0 unless $line =~ /\n$/ && $row < @coolingMapTemperatures;
+        my @fields = split ' ', $line;
+        return 0 if @fields != 4 || grep { !finiteNumber($_) } @fields;
+        my $expected = sprintf('%.*e', $temperaturePrecision, $coolingMapTemperatures[$row]);
+        return 0 if $fields[0] != $expected || $fields[3] <= 0;
+        ++$row;
+    }
+    return $row > 0 && $row == @coolingMapTemperatures;
+}
+
+sub waitForWorker {
+    my $pid;
+    do { $pid = wait(); } while ($pid < 0 && $!{EINTR});
+    die "Could not wait for a CIAOLoop worker: $!\n" if $pid < 0;
+    my $status = $?;
+    my ($slot, $marker, $index, $line) = @{delete $workers{$pid}};
+    unlink $marker;
+    push @machinesAvailable, $slot;
+    if ($status) {
+        ++$failedMaps;
+        warn "Worker for run $index failed (wait status $status).\n";
+    }
+    else {
+        &recordFinishedRun($index, $line);
+    }
+}
+
 sub runCloudyMode {
-    my ($runFileString,@loopCommands) = @_;
+    my ($line, @loopCommands) = @_;
+    $line = "\n" unless defined $line;
+    my $index = $currentRunIndex++;
+    return if $multiParts && ($index < $multiPartStartIndex || $index > $multiPartEndIndex);
+    return if !$resumeCooling && $restart && $index < $restartIndex;
+    return if $failedMaps && $exitOnCrash;
 
-    # if this is a test, only update run file
-    unless ($test || ($restart && ($currentRunIndex < $restartIndex)) ||
-	    ($multiParts && ($currentRunIndex < $multiPartStartIndex)) ||
-	    ($multiParts && ($currentRunIndex > $multiPartEndIndex))) {
-
-	# if running in parallel, do it this way
-	if ($parallel) {
-
-	    # index in machine list of machine to be assigned
-	    my $machineToAssign = 0;
-
-	    # keep looping until there is a machine available to run Cloudy
-	  WAIT: while (1) {
-
-	      # if there's a machine available, put it to use
-	      if (@machinesAvailable) {
-
-		  # get first machine in line
-		  $machineToAssign = shift @machinesAvailable;
-
-		  # set that machine as unavailable
-		  push @machinesUnavailable, $machineToAssign;
-
-		  # signal that machine is in use by creating a unique file
-		  my $runningMachineFile;
-		  if ($multiParts) {
-		      $runningMachineFile = $outputDir . $outputFilePrefix . 
-			  ".part" . $thisMultiPart . "_" . $totalMultiParts . 
-			  "_" . $machineToAssign . ".mach";
-		  }
-		  else {
-		      $runningMachineFile = $outputDir . $outputFilePrefix . "_" . $machineToAssign . ".mach";
-		  }
-		  open (MACH, ">$runningMachineFile");
-		  print MACH "$machines[$machineToAssign-1] starting run $currentRunIndex at " . scalar (localtime) . "\n";
-		  close (MACH);
-		
-		  # let's fork
-		  # Parent will do nothing, return to managing everything.
-		  # Child will make the call to Cloudy.
-		  if (my $pid = fork) {
-		      # This is the parent.
-		      # Get out of this loop.
-
-		      # keep track of PIDs for the children
-		      $pids[$machineToAssign] = $pid;
-
-		      last WAIT;
-		  }
-
-		  else {
-		      # This is the child.
-		      # Run Cloudy and then exit.
-
-		      # get the machine name to run on
-		      # machine numbers are 1 based
-		      $myMachine = $machines[$machineToAssign-1];
-
-		      my $tstart = time;
-		      print scalar(localtime) . " - ";
-		      print "$currentRunIndex/$totalRuns started on $myMachine.\n";
-
-		      # run
-		      $cloudyRunModes[$cloudyRunMode]->(@loopCommands);
-
-		      my $tend = time;
-		      print scalar(localtime) . " - ";
-		      print "$currentRunIndex/$totalRuns finished in " . ($tend - $tstart) . " s on $myMachine.\n";
-
-		      # signal that machine is no longer in use by deleting its file
-		      unlink $runningMachineFile;
-
-		      # Child's work is done, so exit.
-		      exit;
-		  }
-	      }
-
-	      #no machine was available, continue to check for machine availability
-	      else {
-
-		  my @machineListTemp = ();
-
-		  # go through all unavailable machines and check if they've become available
-		  while (my $machOut = shift @machinesUnavailable) {
-
-		      my $machineUnavailableFile;
-		      if ($multiParts) {
-			  $machineUnavailableFile = $outputDir . $outputFilePrefix . 
-			      ".part" . $thisMultiPart . "_" . $totalMultiParts . 
-			      "_" . $machOut . ".mach";
-		      }
-		      else {
-			  $machineUnavailableFile = $outputDir . $outputFilePrefix . "_" . $machOut . ".mach";
-		      }
-
-		      # if machine's file still exists, it's still unavailable
-		      if (-e $machineUnavailableFile) {
-			  push @machineListTemp,$machOut;
-		      }
-
-		      # if it doesn't exist, put it back into list of available machines
-		      else {
-			  push @machinesAvailable,$machOut;
-
-			  # wait for children to finish so they don't become zombies.
-			  waitpid($pids[$machOut],0);
-		      }
-
-		  }
-
-		  @machinesUnavailable = @machineListTemp;
-
-		  # wait a bit if no machine became available
-		  sleep 10 unless @machinesAvailable;
-	      }
-
-	  } # end while loop
-
-	} # end parallel mode branch
-
-	# if running in serial mode, do it this way
-	else {
- 
-	    # run Cloudy
-	    my $tstart = time;
-	    print scalar(localtime) . " - ";
-	    print "$currentRunIndex/$totalRuns started.\n";
-
-	    $cloudyRunModes[$cloudyRunMode]->(@loopCommands);
-
-	    my $tend = time;
-	    print scalar(localtime) . " - ";
-	    print "$currentRunIndex/$totalRuns finished in " . ($tend - $tstart) . " s.\n";
-
-	} # end serial mode branch
-
-    } # end if ($test)
-
-
-    # update run file
-    # if this is a restart, only append if we've passed the restart index
-    # if running in multiple parts, only append if we're in range of this part
-    unless (($restart && ($currentRunIndex <= $restartIndex)) ||
-	    ($multiParts && ($currentRunIndex < $multiPartStartIndex)) ||
-	    ($multiParts && ($currentRunIndex > $multiPartEndIndex))) {
-
-	# append run file
-	open (RUN, ">>$runFile") or die "Couldn't open $runFile to append.\n";
-	print RUN "$currentRunIndex\t$runFileString";
-	close (RUN);
+    if ($test || ($resumeCooling && exists $previousRows{$index}
+                  && $previousRows{$index} eq $line && &coolingMapComplete($index))) {
+        &recordFinishedRun($index, $line);
+        return;
     }
 
-    $currentRunIndex++;
+    my $marker;
+    if ($parallel) {
+        &waitForWorker() until @machinesAvailable;
+        return if $failedMaps && $exitOnCrash;
+        my $slot = shift @machinesAvailable;
+        my $part = $multiParts ? ".part${thisMultiPart}_$totalMultiParts" : '';
+        $marker = "$outputDir$outputFilePrefix${part}_$slot.mach";
+        open my $file, '>', $marker or die "Cannot create $marker: $!\n";
+        print {$file} "$machines[$slot-1] starting run $index at ", scalar(localtime), "\n";
+        close $file;
+        my $pid = fork();
+        unless (defined $pid) {
+            unlink $marker;
+            die "Could not fork worker: $!\n";
+        }
+        if ($pid) {
+            $workers{$pid} = [$slot, $marker, $index, $line];
+            return;
+        }
+        $myMachine = $machines[$slot-1];
+    }
+
+    # Mode routines use the current grid index to name output files.
+    $currentRunIndex = $index;
+    my $where = $parallel ? " on $myMachine" : '';
+    my $start = time;
+    print scalar(localtime), " - $index/$totalRuns started$where.\n";
+    $cloudyRunModes[$cloudyRunMode]->(@loopCommands);
+    my $ok = $cloudyRunMode != 1 || &coolingMapComplete($index);
+    if ($ok) {
+        print scalar(localtime), " - $index/$totalRuns finished in ", time-$start, " s$where.\n";
+    }
+    else {
+        warn "Cooling map $index has missing or invalid temperature rows.\n";
+    }
+    exit($ok ? 0 : 1) if $parallel;
+    $currentRunIndex = $index + 1;
+    if ($ok) {
+        &recordFinishedRun($index, $line);
+    }
+    else {
+        ++$failedMaps;
+    }
 }
 
 #####################################################################
@@ -1635,7 +1645,7 @@ sub runCloudyMode {
 # check Cloudy ouput to see if warnings were produced or a crash occurred
 
 sub checkForCrash {
-    my ($outputFile) = @_;
+    my ($outputFile, $status) = @_;
     open (OUTPUT, "<$outputFile") or die "Couldn't open $outputFile to check Cloudy output.\n";
     my @lines = <OUTPUT>;
     close (OUTPUT);
@@ -1659,16 +1669,11 @@ sub checkForCrash {
     # Cloudy versions 07.02 and earlier.
     ## if (!($lines[-1] =~ /Stop in maincl/) || ($lines[-1] =~ /return value is 1/)) {
     # Cloudy versions 08 and later.
-    if (!($lines[-1] =~ /Cloudy exited OK/) || 
+    if ($status || !@lines || !($lines[-1] =~ /Cloudy exited OK/) ||
 	($lines[-1] =~ /return value is 1/)) {
 	$cloudyCrashed = 1;
 
-	# don't exit if running in parallel
-	# If child exits here, that machine will never be used again.
-	unless ($parallel) {
-	    die "Cloudy has crashed!  Check $outputFile for details.\n"
-		if ($exitOnCrash);
-	}
+        die "Cloudy has crashed!  Check $outputFile for details.\n" if $exitOnCrash;
 
     }
 
@@ -1956,6 +1961,9 @@ sub coolingMapMode {
     # suffix for temporary files
     my $tempFileSuffix = ".temp";
 
+    # Preserve the last table if its saved raw outputs cannot be reprocessed.
+    my $tableToWrite = $reprocess_run ? "$dataOutputFile.reprocessing" : $dataOutputFile;
+
     # if this is a restart, and this is the interrupted file, delete old files
     unless ($reprocess_run) {
 	unlink $inputFile if (-e $inputFile);
@@ -2007,7 +2015,7 @@ sub coolingMapMode {
     my $tempPhysicalConditionsFile = $physicalConditionsFile . $tempFileSuffix;
 
     # create file header
-    open (OUT, ">$dataOutputFile") or die "Can't open $dataOutputFile to write the header.\n";
+    open (OUT, ">$tableToWrite") or die "Can't open $tableToWrite to write the header.\n";
     print OUT "# " . scalar (localtime) . "\n";
     print OUT "#\n";
     print OUT "# Cooling Map File\n";
@@ -2065,6 +2073,12 @@ sub coolingMapMode {
 	my $cloudyCrashed = 0;
 	my @warnings = ();
 
+        unless ($reprocess_run) {
+            for my $file ($tempCoolingFile, $tempHeatingFile, $tempAbundanceFile,
+                          $tempIonizationFile, $tempPhysicalConditionsFile) {
+                unlink $file or die "Cannot remove previous $file: $!\n" if -e $file;
+            }
+        }
 	# run Cloudy and get warnings and crash flag
 	($cloudyCrashed,@warnings) = &runCloudy($tempInputFile,$tempOutputFile,@runCommands);
 
@@ -2081,9 +2095,8 @@ sub coolingMapMode {
 
         # Look for a crash in a reprocess run.
         if ($reprocess_run) {
-            if (&makeTempFile($tempPhysicalConditionsFile, $separator)) {
-                $cloudyCrashed = 1;
-            }
+            die "Incomplete saved physical conditions $separator"
+                if &makeTempFile($tempPhysicalConditionsFile, $separator);
         }
 
 	# warn if there was a crash
@@ -2102,11 +2115,11 @@ sub coolingMapMode {
 	else {
 	    # get H and e- number density
 	    my ($hden,$eden) = &getPhysicalConditions($tempPhysicalConditionsFile,
-						      $separator);
+						      $separator, $temperature);
 
 	    # get heating and cooling
 	    ($heating,$cooling) = &getCooling($tempCoolingFile,
-					      $separator);
+					      $separator, $temperature);
 
 	    # scale heating and cooling values
 	    my $scaleFactor;
@@ -2133,6 +2146,8 @@ sub coolingMapMode {
 	    if ($saveCloudyOutputFiles) {
 		&pushFile($inputFile,$tempInputFile,(sprintf "## Input for T = %.3e.\n", $temperature));
 		&pushFile($outputFile,$tempOutputFile,(sprintf "## Output for T = %.3e.\n", $temperature));
+	    }
+	    if ($saveCloudyOutputFiles || $saveMinimumOutputFiles) {
 		&pushFile($coolingFile,$tempCoolingFile,(sprintf "## Cooling punch for T = %.3e.\n", $temperature));
 		&pushFile($heatingFile,$tempHeatingFile,(sprintf "## Heating punch for T = %.3e.\n", $temperature));
 		&pushFile($abundanceFile,$tempAbundanceFile,(sprintf "## Abundance punch for T = %.3e.\n", $temperature));
@@ -2149,13 +2164,19 @@ sub coolingMapMode {
 	  }
 
 	# output Te, heating, cooling, and mmw to file
-	open (OUT, ">>$dataOutputFile") or die "Can't open $dataOutputFile to write out data.\n";
+	open (OUT, ">>$tableToWrite") or die "Can't open $tableToWrite to write out data.\n";
 	printf OUT "%.".$temperaturePrecision."e\t%.".
 	  $heatingPrecision."e\t%.".$coolingPrecision."e\t%.".
 	    $mmwPrecision."f\n", $temperature, $heating, $cooling, $mmw;
 	close (OUT);
 
     } # end loop over temperature
+
+    if ($reprocess_run) {
+        die "Invalid reprocessed table $tableToWrite; keeping $dataOutputFile.\n"
+            unless coolingMapComplete($currentRunIndex, $tableToWrite);
+        rename $tableToWrite, $dataOutputFile or die "Cannot replace $dataOutputFile: $!\n";
+    }
 
     # delete temp files
     unlink $tempInputFile,
@@ -2165,9 +2186,6 @@ sub coolingMapMode {
     $tempAbundanceFile,
     $tempIonizationFile,
     $tempPhysicalConditionsFile;
-
-    # delete Cloudy input/output files
-    unlink $inputFile,$outputFile;
 
     # delete user specified temp files
     foreach my $userFile (@userFiles) {
@@ -2259,24 +2277,38 @@ sub coolingMapModeInitialize {
 # Parse through Cloudy output file made with 'punch cooling' command 
 # and return total heating and cooling.
 
+# Check the final numerical row, including the temperature actually reported
+# by Cloudy. Older Cloudy releases may print fewer digits than C25.
+sub readZoneFields {
+    my ($path, $requestedTemperature) = @_;
+    open my $file, '<', $path or die "Cannot read $path: $!\n";
+    my $last;
+    while (my $line = <$file>) {
+        $last = $line if $line =~ /\S/;
+    }
+    my @fields = defined($last) ? split(' ', $last) : ();
+    die "Missing or invalid numerical data in $path.\n"
+        if @fields < 4 || grep { !finiteNumber($_) } @fields[0..3];
+    if (defined $requestedTemperature) {
+        my ($mantissa, $exponent) = split /e/i, $fields[1];
+        my ($decimals) = $mantissa =~ /\.(\d*)$/;
+        my $unit = 10**(($exponent // 0) - length($decimals // ''));
+        die "Wrong temperature $fields[1] in $path (expected $requestedTemperature K).\n"
+            if $fields[1] <= 0 ||
+                abs($fields[1] - $requestedTemperature) > 0.5*$unit + 1e-7*$requestedTemperature;
+    }
+    return @fields[0..3];
+}
+
 sub getCooling {
-    my ($coolingFile, $separator) = @_;
+    my ($coolingFile, $separator, $temperature) = @_;
 
     # if this is a reprocess run, create a temp file from the data
     if ($reprocess_run) {
-      &makeTempFile($coolingFile, $separator);
+      die "Incomplete saved cooling in $coolingFile $separator" if &makeTempFile($coolingFile, $separator);
     }
 
-    open (COOL, "<$coolingFile") or die "Couldn't open $coolingFile to get cooling.\n";
-    my @lines = <COOL>;
-    close (COOL);
-
-    # The line below works for Cloudy version 06 and earlier.
-    # my (undef,$heating,$cooling,undef) = split /\t/, $lines[-1];
-
-    # The line below works for Cloudy version 07 and later.
-    my (undef,undef,$heating,$cooling,undef) = split /\t/, $lines[-1];
-
+    my (undef, undef, $heating, $cooling) = readZoneFields($coolingFile, $temperature);
     return ($heating,$cooling);
 }
 
@@ -2350,21 +2382,17 @@ sub getHeatingContribution {
 # conditions' command and return H density and electron density.
 
 sub getPhysicalConditions {
-    my ($physicalConditionsFile, $separator) = @_;
+    my ($physicalConditionsFile, $separator, $temperature) = @_;
 
     # if this is a reprocess run, create a temp file from the data
     if ($reprocess_run) {
-      &makeTempFile($physicalConditionsFile, $separator);
+      die "Incomplete saved physical conditions in $physicalConditionsFile $separator"
+          if &makeTempFile($physicalConditionsFile, $separator);
     }
 
-    open (PHYS, "<$physicalConditionsFile") or die 
-	"Couldn't open $physicalConditionsFile to get physicalConditions.\n";
-    my @lines = <PHYS>;
-    close (PHYS);
-
-    my @onLine = split /\t/, $lines[-1];
-
-    return ($onLine[2],$onLine[3]);
+    my (undef, undef, $hden, $eden) = readZoneFields($physicalConditionsFile, $temperature);
+    die "Unphysical densities in $physicalConditionsFile.\n" if $hden <= 0 || $eden < 0;
+    return ($hden, $eden);
 }
 
 #####################################################################
@@ -2378,16 +2406,24 @@ sub getMeanMolecularWeight {
 
     # if this is a reprocess run, create a temp file from the data
     if ($reprocess_run) {
-      &makeTempFile($abundanceFile, $separator);
-      &makeTempFile($ionizationFile, $separator);
+      die "Incomplete saved abundance in $abundanceFile $separator" if &makeTempFile($abundanceFile, $separator);
+      die "Incomplete saved ionization in $ionizationFile $separator" if &makeTempFile($ionizationFile, $separator);
     }
 
     # read abundances from file
     open (ABUND, "<$abundanceFile") or die "Could not open $abundanceFile for reading abundances.\n";
     my @lines = <ABUND>;
     close (ABUND);
-    chomp @lines;
-    my @abundances = split /\t/, $lines[-1];
+    my $expectedAbundances;
+    my $last;
+    for my $line (@lines) {
+        $last = $line if $line =~ /\S/;
+        $expectedAbundances = scalar(split ' ', $line) - 1 if $line =~ /^#abund\s+H(?:\s|$)/i;
+    }
+    my @abundances = defined($last) ? split(' ', $last) : ();
+    die "Missing or invalid abundance data in $abundanceFile.\n"
+        if !@abundances || (defined($expectedAbundances) && @abundances != $expectedAbundances)
+           || grep { !finiteNumber($_) } @abundances;
 
     # read ionization fractions from file
     open (ION, "<$ionizationFile") or die "Couldn't open $ionizationFile for reading ionization states.\n";
@@ -2422,10 +2458,13 @@ sub getMeanMolecularWeight {
 	
 	while ((my $fraction = substr $lines[$q],0,7,"") && ($shell <= $species)) {
 	    $logIonizationFraction[$species-1][$shell] = $fraction;
-	    $ionizationPointers[$species-1][$shell] = \$fraction;
+	    $ionizationPointers[$species-1][$shell] = \$logIonizationFraction[$species-1][$shell];
 	    $shell++;
 	}
     }
+
+    die "Too few abundance entries in $abundanceFile for ions in $ionizationFile.\n"
+        if @abundances < @logIonizationFraction;
 
     # fix round-off error so that total fraction is 1 (at least closer to 1 than before)
     for (my $q = 0;$q < @ionizationPointers;$q++) {
@@ -2436,13 +2475,17 @@ sub getMeanMolecularWeight {
 		$totalFraction += 10**(${$ionizationPointers[$q][$w]});
 	    }
 	}
-	# adjust most abundant ionization state so total fraction is 1
-	if ($totalFraction > 1) {
-	    ${$ionizationPointers[$q][-1]} = -30;
-	}
-	else {
-	    ${$ionizationPointers[$q][-1]} = log(1-$totalFraction)/log(10);
-	}
+        # C25 prints log10 fractions to three decimal places. Only correct
+        # discrepancies consistent with that rounding. A missing charge
+        # state or a molecular component must not be assigned to an ion.
+        my $largest = $ionizationPointers[$q][-1];
+        my $sum = $totalFraction + 10**$$largest;
+        if (abs($sum - 1) > 10**0.0005 - 1 || $totalFraction >= 1) {
+            warn sprintf("Ion fractions for Z=%d sum to %.6g in %s; retaining printed values %s",
+                         $q + 1, $sum, $ionizationFile, $separator) if $abundances[$q] > -30;
+            next;
+        }
+        $$largest = log(1 - $totalFraction)/log(10);
     }
 
     # calculate total mass and total particles
