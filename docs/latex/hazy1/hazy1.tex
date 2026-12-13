@@ -1,0 +1,114 @@
+\documentclass[12pt]{book}
+% !TEX root = hazy1.tex
+%\includeonly{intro}
+%\includeonly{define}
+%\includeonly{cmdintro}
+%\includeonly{cont-def}
+%\includeonly{cont-lum}
+%\includeonly{cont-shp}
+%\includeonly{compos}
+%\includeonly{density}
+%\includeonly{geometry}
+%\includeonly{optdepth}
+%\includeonly{therm}
+%\includeonly{dynamics-time}
+%\includeonly{stopping}
+%\includeonly{conout}
+%\includeonly{optimize}
+%\includeonly{grid}
+%\includeonly{miscell}
+%\includeonly{latex_style}
+
+\input{../head_info}
+\input{../common/macros}
+\input{../variables}
+
+\begin{document}
+\frontmatter
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+%  title page
+\begin{titlepage}
+\begin{center}
+
+\Huge
+Hazy\\
+\Large
+\emph{a brief introduction to \Cloudy\ C\VERSION}\\
+\LARGE
+1. Introduction and commands
+
+\begin{figure}
+\begin{center}
+\hspace*{-1cm}
+\includegraphics[clip=on,width=\columnwidth,height=0.6\textheight,keepaspectratio]{Gunasekera2024.png}
+\end{center}
+\end{figure}
+
+\vspace{10 mm }
+\LARGE
+\emph{Cloudy \& Associates} \\
+\Large
+\href{http://www.nublado.org}{www.nublado.org} \\
+\normalsize
+\today
+\end{center}
+\end{titlepage}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% page with one figure and boilerplate text
+\clearpage
+\input{../frontis_common}
+\vspace{5mm}
+\noindent
+{\small
+{\em Cover image:}
+Cloudy's simulation of the outer region of the Perseus galaxy cluster. 
+The figure shows resolved fine-structure one-electron doublets
+such as \ion{Fe}{26}.
+A spectral resolution of $R=0.25$~eV and a log column density of 24 were used. $J$-splitting of the 
+one-electron $n$P$-1$S lines is a major improvement in this
+release of Cloudy, as described in \citet{2024arXiv241201606G}.
+}
+\clearpage
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% table of contents page - only include top two levels
+\tableofcontents
+\listoffigures
+\listoftables
+
+\clearpage
+\mainmatter
+% proofed 1 - read over latex file, remove dead xrefs,
+% include figures, make xregs to figs and tables live
+% NB the equations have not been checked
+% proofed 2 - print document and read in detail
+\include{intro}      
+\include{define}     
+\include{cmdintro}   
+\include{cont-def}   
+\include{cont-lum}   
+\include{cont-shp}   
+\include{compos}     
+\include{density}    
+\include{geometry}   
+\include{optdepth}   
+\include{therm}      
+\include{ControllingModelAtoms}      
+\include{chemistry}      
+\include{dynamics-time}
+\include{stopping}   
+\include{conout}     
+\include{optimize}   
+\include{grid}       
+\include{miscell}    
+\appendix
+\include{vanhoof_grain_model}
+\include{vanhoof_atmosphere_grids}
+\include{latex_style}
+\backmatter
+\bibliographystyle{plainnat}
+\bibliography{../common/bibliography2}
+
+\end{document}
