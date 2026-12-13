@@ -6,7 +6,9 @@ The eight parameter files are ready for full production. The launcher runs the e
 
 The clone includes a [project-specific patch](cloudy/c25.00-hm12.patch) for [Cloudy C25.00](https://data.nublado.org/cloudy_releases/c25/) and the [Cloudy license](cloudy/license.txt). The patch saves weak heating and cooling fractions in scientific notation and recomputes radiative recombination cooling after a fixed-temperature iteration resets the coefficients. It keeps Cloudy's discrete calculation for abundant species. The archive and executable stay outside Git.
 
-These commands assume the `hm12-production` branch is checked out in `~/cloudy_cooling_tools`. If you already extracted a fresh C25.00 release into `~/cloudy-hm12`, skip the download and extraction. The checksum below comes from the archive used in our tests.
+If you cloned the [already patched Cloudy branch](https://github.com/aqua-hl/cloudy_cooling_tools/tree/cloudy-c25-hm12), follow its build instructions and skip directly to [running the tests](#run-on-a-compute-node). Keep the CIAOLoop checkout on `hm12-production`.
+
+The archive instructions below assume the `hm12-production` branch is checked out in `~/cloudy_cooling_tools`. If you already extracted a fresh C25.00 release into `~/cloudy-hm12`, skip the download and extraction. The checksum below comes from the archive used in our tests.
 
 ```sh
 cd "$HOME"
@@ -23,10 +25,12 @@ HM12_PATCH="$HOME/cloudy_cooling_tools/hm12_production/cloudy/c25.00-hm12.patch"
 cd "$HOME/cloudy-hm12/c25.00/source" &&
     patch --dry-run -p1 < "$HM12_PATCH" &&
     patch -p1 < "$HM12_PATCH" &&
-    make -j"${SLURM_CPUS_PER_TASK:-1}" NATIVE=
+    make -j"${SLURM_CPUS_PER_TASK:-1}" NATIVE= EXTRA=-DUSE_DENORM
 ```
 
-Keep the extracted directory tree in place so Cloudy can find its data. After the build succeeds, check that the log ends with `Cloudy exited OK`. Then run the HM12 smoke test below to check the physics and the saved fractions.
+On x86-64 with GCC, `-DUSE_DENORM` keeps very small recombination rates positive. The 10 K no-UVB model with `eden -30` can otherwise fail the `Heavy.xLyaHeavy` assertion in `ion_recomb.cpp`. If the source is already patched and compiled, run `make -W cpu.cpp NATIVE= EXTRA=-DUSE_DENORM` in the source directory to force the relevant file to rebuild. Leave `eden -30` in the no-UVB inputs.
+
+Keep the extracted directory tree in place so Cloudy can find its data. Check the test log for `denormalized float: T` and `Cloudy exited OK`. Then run the HM12 smoke test below in a fresh output directory to check the physics and the saved fractions.
 
 ```sh
 export CLOUDY_EXE="$HOME/cloudy-hm12/c25.00/source/cloudy.exe"
