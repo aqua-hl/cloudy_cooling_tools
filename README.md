@@ -1,5 +1,7 @@
 # Cloudy cooling tools
 
+For the full HM12 grids, see [CIAOLoop production inputs and cluster commands](hm12_production/README.md).
+
 Hello! This code is very old. It mostly still works, but is poorly
 organized and documented. Contributions very welcome and
 appreciated. Contact Britton Smith at brittonsmith@gmail.com with any

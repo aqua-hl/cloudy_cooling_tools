@@ -1,0 +1,25 @@
+# No UV background, optically thin, 0.001 solar.
+# CIAOLoop uses ./cloudy.exe and writes to the working directory.
+outputFilePrefix = noUVB
+saveCloudyOutputFiles = 1
+exitOnCrash = 1
+runStartIndex = 1
+test = 0
+cloudyRunMode = 1
+
+coolingMapTmin = 1e1
+coolingMapTmax = 1e9
+coolingMapTpoints = 161
+coolingScaleFactor = 1
+coolingMapUseJeansLength = 0
+
+command stop zone 1
+command iterate to convergence
+command coronal equilibrium
+command set WeakHeatCool -20
+command no H2 molecule
+command no charge transfer
+command metals -3 log
+command eden -30
+
+loop [hden] (-10;4;0.5)

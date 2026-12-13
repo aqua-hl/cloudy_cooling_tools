@@ -1,0 +1,8 @@
+/runs/
+/cloudy.exe
+/*.run
+/*.run.part*
+/*.mach
+/*_run[0-9]*.*
+/*.log
+/cloudy.sha256
