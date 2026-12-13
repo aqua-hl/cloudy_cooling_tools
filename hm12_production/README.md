@@ -91,6 +91,20 @@ Use `--resume-temperatures` on each restart. Plain `-r` restarts incomplete maps
 
 If validation fails, keep the existing files and inspect the named file before retrying. A disconnect during an append can leave a partial line or an extra raw block. The restart stops before changing the affected grid. Use a new output root when changing inputs, spectra or solver. Review Cloudy cautions and convergence diagnostics before using the results.
 
+### Resuming under Slurm
+
+Run [resume.sbatch](resume.sbatch) from this directory to continue an existing `all` production job. The script uses the executable linked in `production/hm_2012`. The checkout, executable, Cloudy data and output root must be visible on the compute node. The defaults request one task on one node with 64 CPUs, 128 GB of memory and ten days on the `all` partition. You can override these settings with `sbatch` options. CIAOLoop starts one worker per allocated CPU.
+
+```sh
+sbatch --test-only resume.sbatch "$HM12_OUT"
+sbatch resume.sbatch "$HM12_OUT"
+squeue -u "$USER" -n hm12-c25
+```
+
+The first command estimates a start time. The second submits the job. Once the job starts, its log is `hm12-<job ID>.log` in the submission directory. Slurm serializes submissions from the same user with this job name. Keep any interactive writers stopped.
+
+When Slurm supplies `SLURM_JOB_END_TIME`, the launcher stops starting new temperatures five minutes before the deadline. Active models can finish and save their rows during that period. A planned pause prints `Paused` in the log and exits with status 75, which Slurm can report as a failed job. Submit the same script again after the job ends to continue. A model that outlasts the five minutes can still hit the time limit. The script never resubmits automatically.
+
 For a direct Perl run from this directory, link your executable as `cloudy.exe` first. For example, the following runs one full pair and writes into the current directory. Use a distinct metal output prefix for each pair.
 
 ```sh

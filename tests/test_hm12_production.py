@@ -1,6 +1,9 @@
 """Exercise the complete production coordinates without launching Cloudy."""
+import hashlib
 import itertools
+import os
 import subprocess
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -10,6 +13,35 @@ PROD = ROOT / "hm12_production"
 
 
 class TestProduction(TestCase):
+    def test_batch_resume_respects_slurm_cutoff(self):
+        with TemporaryDirectory() as temp:
+            out = Path(temp)
+            case = out / "production" / "hm_2012"
+            case.mkdir(parents=True)
+            solver = case / "cloudy.exe"
+            solver.write_text("#!/bin/sh\ntouch called\nexit 1\n")
+            solver.chmod(0o755)
+            (case / "cloudy.sha256").write_text(hashlib.sha256(solver.read_bytes()).hexdigest() + "\n")
+            for name in ("HM12_UVB", "metal_free.dat"):
+                (case / name).symlink_to(PROD / name)
+            par = (PROD / "hm_2012.par").read_text()
+            (case / "hm_2012.par").write_text(par)
+            (case / "coords.par").write_text(par.replace("test = 0", "test = 1"))
+            subprocess.run(["perl", PROD / "CIAOLoop", "coords.par"], cwd=case,
+                           stdout=subprocess.PIPE, check=True, timeout=15)
+            manifest = case / "hm_2012.run"
+            manifest.write_text("".join(s for s in manifest.read_text().splitlines(True)
+                                        if s.startswith("#")))
+            env = dict(os.environ, SLURM_SUBMIT_DIR=str(PROD), SLURM_JOB_ID="test",
+                       SLURM_CPUS_PER_TASK="2", SLURM_JOB_END_TIME=str(int(time.time()) + 60))
+            result = subprocess.run(["bash", PROD / "resume.sbatch", out], cwd=out, env=env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, timeout=20)
+            self.assertEqual(result.returncode, 75, result.stdout)
+            self.assertIn("Paused hm_2012", result.stdout)
+            self.assertFalse((case / "called").exists())
+            self.assertFalse((case / "hm_2012_mf.run").exists())
+
     def test_full_grids(self):
         for name in ("hm_2012", "hm_2012_sh", "noUVB", "noUVB_shielded"):
             with self.subTest(case=name), TemporaryDirectory() as temp:

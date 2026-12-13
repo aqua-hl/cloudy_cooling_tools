@@ -79,8 +79,13 @@ def run_pair(case, args, exe):
     first_rows = None
     for prefix in prefixes:
         restart = "-rt" if args.resume_temperatures else "-r"
-        subprocess.run(["perl", str(HERE / "CIAOLoop"), restart, "-np", str(args.jobs),
-                        prefix + ".par"], cwd=path, check=True)
+        result = subprocess.run(["perl", str(HERE / "CIAOLoop"), restart, "-np",
+                                 str(args.jobs), prefix + ".par"], cwd=path)
+        if result.returncode == 75 and args.resume_temperatures and "CIAOLOOP_STOP_AT" in os.environ:
+            print(f"Paused {prefix} before the time limit. Resubmit with the same output root.",
+                  flush=True)
+            raise SystemExit(75)
+        result.check_returncode()
         rows = [s for s in (path / (prefix + ".run")).read_text().splitlines()
                 if s.strip() and not s.startswith("#")]
         if len(rows) != expected or (first_rows is not None and rows != first_rows):

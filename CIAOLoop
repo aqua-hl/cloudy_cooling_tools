@@ -79,6 +79,8 @@ my $resume = 0;
 my $resumeTemperatures = 0;
 my $checkingTemperatures = 0;
 my %savedTemperatures;
+my $stopAt = $ENV{CIAOLOOP_STOP_AT};
+my $paused = 0;
 
 # A reprocess run (using existing data) 
 # or a run that will call Cloudy.
@@ -494,6 +496,7 @@ else {
 # Reap all workers, including those active when another worker failed.
 &waitForWorker() while %workers;
 die "$failedMaps map(s) failed. See the preceding diagnostics.\n" if $failedMaps;
+exit 75 if $paused;
 
 # The End
 print "Run completed successfully at " . scalar (localtime) . "\n";
@@ -1643,6 +1646,12 @@ sub checkSavedBlocks {
     die $error if $block != $rows || ($block && !$body);
 }
 
+# A batch job may set an absolute cutoff for starting another calculation.
+# Workers finish the current Cloudy call and all its file appends first.
+sub timeToPause {
+    return $resumeTemperatures && defined($stopAt) && $stopAt =~ /^\d+$/ && time >= $stopAt;
+}
+
 sub waitForWorker {
     my $pid;
     do { $pid = wait(); } while ($pid < 0 && $!{EINTR});
@@ -1651,7 +1660,10 @@ sub waitForWorker {
     my ($slot, $marker, $index, $line) = @{delete $workers{$pid}};
     unlink $marker;
     push @machinesAvailable, $slot;
-    if ($status) {
+    if ($status == (75 << 8) && timeToPause()) {
+        $paused = 1;
+    }
+    elsif ($status) {
         ++$failedMaps;
         warn "Worker for run $index failed (wait status $status).\n";
     }
@@ -1700,9 +1712,13 @@ sub runCloudyMode {
     }
 
     my $marker;
+    if ($paused || timeToPause()) {
+        $paused = 1;
+        return;
+    }
     if ($parallel) {
         &waitForWorker() until @machinesAvailable;
-        return if $failedMaps && $exitOnCrash;
+        return if $paused || ($failedMaps && $exitOnCrash);
         my $slot = shift @machinesAvailable;
         my $part = $multiParts ? ".part${thisMultiPart}_$totalMultiParts" : '';
         $marker = "$outputDir$outputFilePrefix${part}_$slot.mach";
@@ -2157,6 +2173,7 @@ sub coolingMapMode {
     my $first = $checkingTemperatures ? 0 : ($saved // 0);
     my $end = $checkingTemperatures ? $saved : scalar @coolingMapTemperatures;
     for (my $i = $first; $i < $end; ++$i) {
+        exit 75 if !$checkingTemperatures && timeToPause();
         my $temperature = sprintf "%f", $coolingMapTemperatures[$i];
 	$cooling = $heating = $mmw = 0;
 
