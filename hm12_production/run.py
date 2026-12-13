@@ -61,18 +61,25 @@ def run_pair(case, args, exe):
     path = args.out.resolve() / ("smoke" if args.smoke else "production") / case
     path.mkdir(parents=True, exist_ok=True)
     print(f"Running {case} in {path}", flush=True)
+    prefixes = (case, case + "_mf")
+    if args.resume_temperatures:
+        for prefix in prefixes:
+            if (path / (prefix + ".run")).exists() or any(path.glob(prefix + "_run*.dat")):
+                for name in ("cloudy.sha256", prefix + ".par"):
+                    if not (path / name).is_file():
+                        raise SystemExit(f"Cannot verify previous run without {path / name}")
     link(path / "cloudy.exe", exe)
     link(path / "metal_free.dat", HERE / "metal_free.dat")
     if case.startswith("hm_"):
         link(path / "HM12_UVB", HERE / "HM12_UVB")
     preserve(path / "cloudy.sha256", hashlib.sha256(exe.read_bytes()).hexdigest() + "\n")
-    prefixes = (case, case + "_mf")
     for prefix in prefixes:
         preserve(path / (prefix + ".par"), parameter_text(prefix, args.smoke))
     expected = 1 if args.smoke else (725 if case.startswith("hm_") else 29)
     first_rows = None
     for prefix in prefixes:
-        subprocess.run(["perl", str(HERE / "CIAOLoop"), "-r", "-np", str(args.jobs),
+        restart = "-rt" if args.resume_temperatures else "-r"
+        subprocess.run(["perl", str(HERE / "CIAOLoop"), restart, "-np", str(args.jobs),
                         prefix + ".par"], cwd=path, check=True)
         rows = [s for s in (path / (prefix + ".run")).read_text().splitlines()
                 if s.strip() and not s.startswith("#")]
@@ -95,6 +102,8 @@ def main():
     parser.add_argument("--jobs", type=int, default=int(os.environ.get("SLURM_CPUS_PER_TASK", "1")),
                         help="local CIAOLoop workers (default SLURM_CPUS_PER_TASK or 1)")
     parser.add_argument("--smoke", action="store_true", help="run a small, separate grid")
+    parser.add_argument("--resume-temperatures", action="store_true",
+                        help="validate saved rows and continue each partial map at its next temperature")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")

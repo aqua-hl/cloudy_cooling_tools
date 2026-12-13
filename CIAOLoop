@@ -74,6 +74,12 @@ my $restart = 0;
 # Resume mode: scan for incomplete maps and start there.
 my $resume = 0;
 
+# Opt-in for cooling runs with saved Cloudy outputs. Check the existing
+# files for every map before replacing the manifest or starting any worker.
+my $resumeTemperatures = 0;
+my $checkingTemperatures = 0;
+my %savedTemperatures;
+
 # A reprocess run (using existing data) 
 # or a run that will call Cloudy.
 my $reprocess_run = 0;
@@ -322,6 +328,9 @@ while (my $arg = shift @ARGV) {
     if ($arg =~ /^-r$/) {
 	$restart = 1;
     }
+    elsif ($arg eq '-rt') {
+        $restart = $resumeTemperatures = 1;
+    }
 
   # restart an incomplete run
     elsif ($arg =~ /^-rx$/) {
@@ -368,6 +377,9 @@ while (my $arg = shift @ARGV) {
 
 # read parameter file
 &readParameterFile($parameterFile);
+die "-rt requires cooling map mode, saveCloudyOutputFiles = 1, exitOnCrash = 1 and a live run.\n"
+    if $resumeTemperatures && ($cloudyRunMode != 1 || !$saveCloudyOutputFiles ||
+                              !$exitOnCrash || $test || $reprocess_run);
 
 # add start index to total number of runs
 $totalRuns += $currentRunIndex - 1;
@@ -408,6 +420,10 @@ if ($resumeCooling) {
     if (-e $runFile) {
         my $newHeader = &readRunHeader($newRunFile);
         my $oldHeader = &readRunHeader($runFile, \%previousRows);
+        if ($resumeTemperatures && $newHeader ne $oldHeader) {
+            unlink $newRunFile;
+            die "Cannot resume temperatures: incomplete or different grid header in $runFile.\n";
+        }
         # Legacy manifests predate the cooling controls record. They cannot
         # establish the original normalization and storage options.
         unless ($oldHeader =~ /^# Cooling map controls:/m) {
@@ -428,6 +444,23 @@ if ($resumeCooling) {
     else {
         # No existing manifest establishes the provenance of any map here.
         $resumeCooling = 0;
+    }
+    if ($resumeTemperatures) {
+        print "Checking saved temperatures for $outputFilePrefix before starting workers.\n";
+        my $start = $currentRunIndex;
+        $checkingTemperatures = 1;
+        eval { @loopCommands ? &recurse() : &runCloudyMode(); };
+        if (my $error = $@) {
+            unlink $newRunFile;
+            die $error;
+        }
+        $checkingTemperatures = 0;
+        $currentRunIndex = $start;
+        my $total = 0;
+        $total += $_ for values %savedTemperatures;
+        my $maps = scalar keys %savedTemperatures;
+        print "$outputFilePrefix: reusing $total saved temperature", ($total == 1 ? '' : 's'),
+              " across $maps map", ($maps == 1 ? '' : 's'), ".\n";
     }
     rename $newRunFile, $runFile or die "Could not replace $runFile: $!\n";
 }
@@ -551,7 +584,8 @@ sub printHelp {
   print "\t-mp <this part> <total parts>: break run into parts to be run separately.\n";
   print "\t-np <number of processors>: run on multiple cores on a single machine.\n";
   print "\t-r: restart run from last file finished.\n";
-  print "\t-rx: resume mode: scan for incomplete files and restart where they left off.\n";
+  print "\t-rt: verify and resume saved temperatures in cooling maps.\n";
+  print "\t-rx: scan for incomplete maps. In cooling mode this works like -r.\n";
   print "\t-x: reprocess existing output data instead of running Cloudy.\n";
 
   exit(0);
@@ -1477,6 +1511,18 @@ sub shell_quote {
     return "'$value'";
 }
 
+sub localSaveCommands {
+    my @commands = @_;
+    if ($cloudyRunMode == 1 && length $outputDir) {
+        my $model = $outputFilePrefix . '_run' . $currentRunIndex;
+        foreach my $command (@commands) {
+            next unless defined $command && $command =~ /^\s*(?:punch|save)\b/i;
+            $command =~ s/"\Q$outputDir$model\E/"$model/;
+        }
+    }
+    return @commands;
+}
+
 sub runCloudy {
     my ($inputFile,$outputFile,@commands) = @_;
 
@@ -1495,11 +1541,7 @@ sub runCloudy {
         $invocation = 'cd ' . shell_quote(File::Spec->rel2abs($outputDir)) .
             ' && exec env ' . shell_quote('CLOUDY_DATA_PATH=' . join(':', @search)) .
             ' ' . shell_quote(File::Spec->rel2abs($cloudyExe));
-        my $model = $outputFilePrefix . '_run' . $currentRunIndex;
-        foreach my $command (@commands) {
-            next unless defined $command && $command =~ /^\s*(?:punch|save)\b/i;
-            $command =~ s/"\Q$outputDir$model\E/"$model/;
-        }
+        @commands = localSaveCommands(@commands);
     }
 
     open (INPUT, ">$inputFile") or die "Could not open $inputFile for writing.\n";
@@ -1546,22 +1588,59 @@ sub finiteNumber {
         && isfinite(0 + $value);
 }
 
-sub coolingMapComplete {
-    my ($index, $path) = @_;
+sub coolingMapRows {
+    my ($index, $path, $expectedHeader) = @_;
     $path //= "${outputDir}${outputFilePrefix}_run${index}.dat";
-    return 0 unless -f $path;
+    return undef unless -f $path;
     open my $file, '<', $path or die "Cannot read $path: $!\n";
     my $row = 0;
+    my $header = '';
     while (my $line = <$file>) {
-        next if $line =~ /^#/;
-        return 0 unless $line =~ /\n$/ && $row < @coolingMapTemperatures;
+        if ($line =~ /^#/) {
+            $header .= $line;
+            next;
+        }
+        return undef unless $line =~ /\n$/ && $row < @coolingMapTemperatures;
         my @fields = split ' ', $line;
-        return 0 if @fields != 4 || grep { !finiteNumber($_) } @fields;
+        return undef if @fields != 4 || grep { !finiteNumber($_) } @fields;
         my $expected = sprintf('%.*e', $temperaturePrecision, $coolingMapTemperatures[$row]);
-        return 0 if $fields[0] != $expected || $fields[3] <= 0;
+        return undef if $fields[0] != $expected || $fields[3] <= 0;
         ++$row;
     }
-    return $row > 0 && $row == @coolingMapTemperatures;
+    return undef if defined($expectedHeader) && $header !~ /^# [^\n]+\n\Q$expectedHeader\E\z/;
+    return $row;
+}
+
+sub coolingMapComplete {
+    my $rows = &coolingMapRows(@_);
+    return defined($rows) && $rows > 0 && $rows == @coolingMapTemperatures;
+}
+
+# A .dat row is written last. Each raw file must have exactly one nonempty,
+# temperature-matched block per saved row. Stream the large Cloudy logs.
+sub checkSavedBlocks {
+    my ($path, $label, $rows) = @_;
+    return if !$rows && !-e $path;
+    open my $file, '<', $path or die "Cannot resume without $path: $!\n";
+    my ($block, $body) = (0, 0);
+    my $error = "Cannot resume: $path does not match its $rows saved temperature rows.\n";
+    while (my $line = <$file>) {
+        if ($line =~ /^## \Q$label\E for T = /) {
+            die $error if ($block && !$body) || $block >= $rows;
+            die $error unless $line eq sprintf("## $label for T = %.3e.\n",
+                                                $coolingMapTemperatures[$block]);
+            ++$block;
+            $body = 0;
+        } else {
+            die $error unless $block && $line =~ /\n\z/;
+            if ($label eq 'Output') {
+                $body = $line =~ /Cloudy exited OK/;
+            } elsif ($line =~ /\S/ && $line !~ /^#/) {
+                $body = 1;
+            }
+        }
+    }
+    die $error if $block != $rows || ($block && !$body);
 }
 
 sub waitForWorker {
@@ -1589,7 +1668,32 @@ sub runCloudyMode {
     return if !$resumeCooling && $restart && $index < $restartIndex;
     return if $failedMaps && $exitOnCrash;
 
-    if ($test || ($resumeCooling && exists $previousRows{$index}
+    if ($checkingTemperatures) {
+        my $key = $outputDir . $outputFilePrefix . "_run" . $index;
+        if (exists $previousRows{$index}) {
+            die "Cannot resume: inconsistent grid coordinates for $key.\n"
+                unless $previousRows{$index} eq $line;
+            if (&coolingMapComplete($index)) {
+                $savedTemperatures{$index} = scalar @coolingMapTemperatures;
+                return;
+            }
+        }
+        unless (-e "$key.dat") {
+            die "Cannot resume: missing $key.dat for existing outputs.\n"
+                if exists $previousRows{$index} ||
+                   grep { -e "$key.$_" } qw(cloudyIn cloudyOut cooling heating abundance ionization physical);
+            return;
+        }
+        die "Cannot resume $key.dat without the original $runFile.\n" unless $resumeCooling;
+        $currentRunIndex = $index;
+        &coolingMapMode(@loopCommands);
+        $currentRunIndex = $index + 1;
+        return;
+    }
+
+    if ($test || ($resumeTemperatures && exists $savedTemperatures{$index}
+                  && $savedTemperatures{$index} == @coolingMapTemperatures)
+              || (!$resumeTemperatures && $resumeCooling && exists $previousRows{$index}
                   && $previousRows{$index} eq $line && &coolingMapComplete($index))) {
         &recordFinishedRun($index, $line);
         return;
@@ -1965,7 +2069,7 @@ sub coolingMapMode {
     my $tableToWrite = $reprocess_run ? "$dataOutputFile.reprocessing" : $dataOutputFile;
 
     # if this is a restart, and this is the interrupted file, delete old files
-    unless ($reprocess_run) {
+    unless ($reprocess_run || $resumeTemperatures) {
 	unlink $inputFile if (-e $inputFile);
 	unlink $outputFile if (-e $outputFile);
 	unlink $coolingFile if (-e $coolingFile);
@@ -2014,23 +2118,31 @@ sub coolingMapMode {
     my $tempIonizationFile = $ionizationFile . $tempFileSuffix;
     my $tempPhysicalConditionsFile = $physicalConditionsFile . $tempFileSuffix;
 
-    # create file header
-    open (OUT, ">$tableToWrite") or die "Can't open $tableToWrite to write the header.\n";
-    print OUT "# " . scalar (localtime) . "\n";
-    print OUT "#\n";
-    print OUT "# Cooling Map File\n";
-    print OUT "#\n";
-    print OUT "# Loop values:\n";
-    print OUT @headerCommands;
-    print OUT "#\n";
-    print OUT "# Data Columns:\n";
-    print OUT "# Te [K]\n";
-    print OUT "# Heating [erg s^-1 cm^3]\n";
-    print OUT "# Cooling [erg s^-1 cm^3]\n";
-    print OUT "# Mean Molecular Weight [amu]\n";
-    print OUT "#\n";
-    print OUT "#Te\t\tHeating\t\tCooling\t\tMMW\n";
-    close (OUT);
+    my $header = join('', "#\n# Cooling Map File\n#\n# Loop values:\n", @headerCommands,
+                      "#\n# Data Columns:\n# Te [K]\n# Heating [erg s^-1 cm^3]\n",
+                      "# Cooling [erg s^-1 cm^3]\n# Mean Molecular Weight [amu]\n",
+                      "#\n#Te\t\tHeating\t\tCooling\t\tMMW\n");
+    my $saved = $savedTemperatures{$currentRunIndex};
+    my $expectedInput = '';
+    if ($checkingTemperatures) {
+        $saved = coolingMapRows($currentRunIndex, $dataOutputFile, $header);
+        die "Cannot resume: bad header or temperature row in $dataOutputFile.\n"
+            unless defined $saved;
+        checkSavedBlocks($outputFile, 'Output', $saved);
+        checkSavedBlocks($coolingFile, 'Cooling punch', $saved);
+        checkSavedBlocks($heatingFile, 'Heating punch', $saved);
+        checkSavedBlocks($abundanceFile, 'Abundance punch', $saved);
+        checkSavedBlocks($ionizationFile, 'Ionization punch', $saved);
+        checkSavedBlocks($physicalConditionsFile, 'Physical conditions punch', $saved);
+        checkSavedBlocks($_, 'User output punch', $saved) for @userFiles;
+    }
+    elsif (!defined $saved) {
+        my $mode = $resumeTemperatures ? '>>' : '>';
+        open my $out, $mode, $tableToWrite or die "Cannot create $tableToWrite: $!\n";
+        die "Unexpected data in $tableToWrite.\n" if $resumeTemperatures && -s $out;
+        print {$out} "# ", scalar(localtime), "\n", $header;
+        close $out or die "Cannot write $tableToWrite: $!\n";
+    }
 
     # loop over specified temperature range, collecting heating, cooling, and ionization state
     my $endingCriterion = defined($coolingMapdT) ? $coolingMapTmax+$coolingMapdT  : $coolingMapTmax*(10**$coolingMapdLogT);
@@ -2040,9 +2152,12 @@ sub coolingMapMode {
     my $cooling;
     my $mmw;
 
-    foreach my $temperature (@coolingMapTemperatures) {
-
-	$temperature = sprintf "%f", $temperature;
+    # Regenerate the exact inputs during preflight. In the worker start
+    # immediately after the last validated row, without touching its files.
+    my $first = $checkingTemperatures ? 0 : ($saved // 0);
+    my $end = $checkingTemperatures ? $saved : scalar @coolingMapTemperatures;
+    for (my $i = $first; $i < $end; ++$i) {
+        my $temperature = sprintf "%f", $coolingMapTemperatures[$i];
 	$cooling = $heating = $mmw = 0;
 
 	my @runCommands = @commands;
@@ -2068,6 +2183,12 @@ sub coolingMapMode {
 	push @runCommands, "punch last abundance file = \"$tempAbundanceFile\"\n";
 	push @runCommands, "punch last ionization means file = \"$tempIonizationFile\"\n";
 	push @runCommands, "punch last physical conditions file = \"$tempPhysicalConditionsFile\"\n";
+
+        if ($checkingTemperatures) {
+            $expectedInput .= sprintf("## Input for T = %.3e.\n", $temperature)
+                            . join('', localSaveCommands(@runCommands));
+            next;
+        }
 
 	# run Cloudy once or twice, depending on below
 	my $cloudyCrashed = 0;
@@ -2171,6 +2292,19 @@ sub coolingMapMode {
 	close (OUT);
 
     } # end loop over temperature
+
+    if ($checkingTemperatures) {
+        if ($saved || -e $inputFile) {
+            open my $input, '<', $inputFile or die "Cannot resume without $inputFile: $!\n";
+            local $/;
+            die "Cannot resume: inputs differ in $inputFile.\n" unless <$input> eq $expectedInput;
+        }
+        $savedTemperatures{$currentRunIndex} = $saved;
+        print "$keyName: verified $saved/", scalar(@coolingMapTemperatures), " temperatures";
+        print ", next T = $coolingMapTemperatures[$saved] K" if $saved < @coolingMapTemperatures;
+        print ".\n";
+        return;
+    }
 
     if ($reprocess_run) {
         die "Invalid reprocessed table $tableToWrite; keeping $dataOutputFile.\n"

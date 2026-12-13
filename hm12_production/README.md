@@ -72,7 +72,24 @@ Each map has 161 logarithmically spaced temperatures from 10 to 10⁹ K. There a
 
 Each case has its own working directory under `$HM12_OUT/production/`. For example, `hm_2012_sh/` contains `hm_2012_sh.run`, `hm_2012_sh_mf.run`, `metals.run` and the corresponding `*_runN.dat` files. All prefixes are local. There is no `outputDir` or machine-specific executable setting in the parameter files. The launcher links the selected executable as `./cloudy.exe` inside each working directory. Keep the raw `.cooling` and `.heating` files for subtraction.
 
-After a job ends, repeat the same command to resume. CIAOLoop uses `-r`, verifies the temperature grid and skips complete recorded maps. It reruns incomplete maps from their first temperature. The launcher checks the executable checksum and parameter text before reusing output. Use a new output root when changing inputs, spectra or solver. Review Cloudy cautions and convergence diagnostics before using the results.
+### Continuing an interrupted run
+
+The `.run` file lists complete maps in order. It can have zero data lines even after many successful Cloudy calculations. For example, count saved temperatures in the first enriched grid with
+
+```sh
+awk '/^[0-9]/ {n++} END {print n+0, "saved rows in", ARGC-1, "maps"}' \
+    "$HM12_OUT"/production/hm_2012/hm_2012_run[0-9]*.dat
+```
+
+Once the original workers have stopped, keep the same output root, executable and model inputs. Back up the interrupted case before the first recovery. From `hm12_production`, use the following command with the number of CPUs allocated on this node.
+
+```sh
+python3 -u run.py all --jobs 8 --out "$HM12_OUT" --resume-temperatures
+```
+
+Use `--resume-temperatures` on each restart. Plain `-r` restarts incomplete maps from the first temperature. The new option selects CIAOLoop `-rt`. It checks the saved executable hash, parameter files and grid, then validates the temperature rows, model inputs and raw output blocks for maps missing from the ordered list. It prints the number of saved rows before launching workers. Each partial map continues at its next temperature. Completed maps waiting for an earlier map to finish are also reused. Files ending in `.temp` belong to the interrupted calculation and are regenerated.
+
+If validation fails, keep the existing files and inspect the named file before retrying. A disconnect during an append can leave a partial line or an extra raw block. The restart stops before changing the affected grid. Use a new output root when changing inputs, spectra or solver. Review Cloudy cautions and convergence diagnostics before using the results.
 
 For a direct Perl run from this directory, link your executable as `cloudy.exe` first. For example, the following runs one full pair and writes into the current directory. Use a distinct metal output prefix for each pair.
 
