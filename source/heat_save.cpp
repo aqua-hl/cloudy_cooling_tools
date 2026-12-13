@@ -1,7 +1,10 @@
 /* This file is part of Cloudy and is copyright (C)1978-2025 by Gary J. Ferland and
  * others.  For conditions of distribution and use see copyright notice in license.txt */
+// Modified for HM12 production. See hm12_production/README.md.
 /*SaveHeat save contributors to local heating, with save heat command, called by punch_do */
 #include "cddefines.h"
+#include <algorithm>
+#include <numeric>
 #include "thermal.h"
 #include "radius.h"
 #include "conv.h"
@@ -19,7 +22,7 @@ void SaveHeat(FILE* io)
 {
 	DEBUG_ENTRY( "SaveHeat()" );
 
-	vector<realnum>SaveVal(LIMELM*LIMELM, -FLT_MAX);
+	vector<double>SaveVal(LIMELM*LIMELM);
 	vector<long>ipsave(LIMELM*LIMELM, INT_MIN);
 	vector<long>jpsave(LIMELM*LIMELM, INT_MIN);
 	vector<long>ipOrdered(LIMELM*LIMELM);
@@ -61,11 +64,11 @@ void SaveHeat(FILE* io)
 			/* Skip advective heating */
 			if( i == 1 && j == 5 )
 				continue;
-			if( safe_div( thermal.heating(i,j), heat_total, 0. ) > SMALLFLOAT )
+			if( heat_total > 0. && thermal.heating(i,j) > 0. )
 			{
 				ipsave[ipnt] = i;
 				jpsave[ipnt] = j;
-				SaveVal[ipnt] = (realnum)( safe_div( thermal.heating(i,j), heat_total, 0. ) );
+				SaveVal[ipnt] = safe_div( thermal.heating(i,j), heat_total, 0. );
 				ipnt++;
 			}
 		}
@@ -76,7 +79,7 @@ void SaveHeat(FILE* io)
 	 * since they would not be counted in derivative correctly */
 	for( long i=0; i < thermal.ncltot; i++ )
 	{
-		if( safe_div( thermal.heatnt[i], heat_total, 0. ) > save.WeakHeatCool )
+		if( heat_total > 0. && safe_div( thermal.heatnt[i], heat_total, 0. ) > save.WeakHeatCool )
 		{
 			realnum awl;
 			awl = thermal.collam[i];
@@ -265,20 +268,9 @@ void SaveHeat(FILE* io)
 		}
 	}
 
-	/* now sort by decreasing importance */
-	/*spsort netlib routine to sort array returning sorted indices */
-	UNUSED int nFail;
-	spsort(/* input array to be sorted */
-		&SaveVal[0], 
-		/* number of values in x */
-		ipnt, 
-		/* permutation output array */
-		&ipOrdered[0], 
-		/* flag saying what to do - 1 sorts into increasing order, not changing
-		 * the original routine */
-		-1, 
-		/* error condition, should be 0 */
-		&nFail);
+	std::iota(ipOrdered.begin(), ipOrdered.begin()+ipnt, 0L);
+	std::stable_sort(ipOrdered.begin(), ipOrdered.begin()+ipnt,
+		[&SaveVal](long a, long b) { return SaveVal[a] > SaveVal[b]; });
 
 	/*>>chng 06 jun 06, change start of save to give same info as cooling 
 	 * as per comment by Yumihiko Tsuzuki */
@@ -296,9 +288,9 @@ void SaveHeat(FILE* io)
 		i = ipsave[ip];
 		j = jpsave[ip];
 		ASSERT( i<LIMELM && j<LIMELM );
-		if(k > 4 && safe_div( thermal.heating(i,j), heat_total, 0. ) < save.WeakHeatCool )
+		if( k > 4 && SaveVal[ip] < save.WeakHeatCool )
 			break;
-		fprintf( io, "\t%s\t%.7f ", 
+		fprintf( io, "\t%s\t%.9e ", 
 			 chLabel[ip].c_str(), SaveVal[ip] );
 	}
 	fprintf( io, " \n" );
@@ -320,7 +312,7 @@ void SaveHeat(FILE* io)
 		long level = -1;
 		/* a line was a major heat source - identify it */
 		TransitionProxy t = FndLineHt(&level);
-		if( safe_div( t.Coll().heat(), heat_total, 0. ) > 0.005 )
+		if( heat_total > 0. && safe_div( t.Coll().heat(), heat_total, 0. ) > 0.005 )
 		{
 			ASSERT( t.associated() );
 			double TauIn = t.Emis().TauIn();

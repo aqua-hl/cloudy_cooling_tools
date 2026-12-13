@@ -1,3 +1,46 @@
+# Cloudy C25.00 with HM12 changes
+
+This branch contains the full [Cloudy C25.00 release](https://data.nublado.org/cloudy_releases/c25/) by Gary J. Ferland and collaborators, with project-specific changes for the HM12 cooling tables. The first commit preserves the release files. The next commit applies the [HM12 patch](https://github.com/aqua-hl/cloudy_cooling_tools/blob/hm12-production/hm12_production/cloudy/c25.00-hm12.patch) and adds these instructions. The [software license](license.txt) and [documentation license](license_doc.txt) are included.
+
+The patch saves small heating and cooling fractions in scientific notation and recomputes radiative recombination cooling when fixed-temperature iterations reset the stored coefficients. It keeps Cloudy's discrete recombination calculation for abundant species. **The patch is already applied.** Skip the download, extraction and patch steps in the CIAOLoop instructions.
+
+## Build and check the cluster copy
+
+Keep your CIAOLoop checkout on `hm12-production`. Clone this branch into a separate, empty directory on a shared filesystem with several GB free. Leave the source and data directories together.
+
+```sh
+git clone --depth 1 --single-branch --branch cloudy-c25-hm12 \
+    https://github.com/aqua-hl/cloudy_cooling_tools.git "$HOME/cloudy-hm12/c25.00"
+```
+
+On an allocated node with GNU Make, Perl and a C++17 compiler, build Cloudy from the clone. The worker count defaults to one outside a Slurm allocation. `NATIVE=` disables CPU-specific tuning, and `REVISION=` selects the C25.00 release version logic used by the archive. Record the Git commit alongside the simulation outputs to identify this modified build.
+
+```sh
+cd "$HOME/cloudy-hm12/c25.00/source"
+git rev-parse HEAD
+make -j"${SLURM_CPUS_PER_TASK:-1}" NATIVE= REVISION=
+```
+
+After compilation succeeds, run Cloudy's built-in test. The end of the log should say `Cloudy exited OK`.
+
+```sh
+export CLOUDY_EXE="$HOME/cloudy-hm12/c25.00/source/cloudy.exe"
+printf 'test\n' | "$CLOUDY_EXE" > "$HOME/cloudy-hm12/cloudy-test.log" 2>&1
+tail -n 5 "$HOME/cloudy-hm12/cloudy-test.log"
+```
+
+In the same shell, check the four CIAOLoop pairs with Python 3.8+ before production. Use a fresh output directory when changing Cloudy builds.
+
+```sh
+cd "$HOME/cloudy_cooling_tools/hm12_production"
+python3 run.py all --smoke --out "$HOME/cloudy-hm12/check"
+```
+
+See the [HM12 production instructions](https://github.com/aqua-hl/cloudy_cooling_tools/blob/hm12-production/hm12_production/README.md#run-on-a-compute-node) for the full runs. Export `CLOUDY_EXE` again in each new job.
+
+## Original release notes
+
+
 # Cloudy
 
 Cloudy is an _ab initio_ spectral synthesis code designed to model a wide range

@@ -1,7 +1,10 @@
 /* This file is part of Cloudy and is copyright (C)1978-2025 by Gary J. Ferland and
  * others.  For conditions of distribution and use see copyright notice in license.txt */
+// Modified for HM12 production. See hm12_production/README.md.
 /*CoolSave save coolants */
 #include "cddefines.h"
+#include <algorithm>
+#include <numeric>
 #include "thermal.h"
 #include "dynamics.h"
 #include "radius.h"
@@ -19,17 +22,14 @@ void CoolSave(FILE * io, const char chJob[])
 	  ip, 
 	  is;
 
-	int nFail;
-
-	double cset, 
-		cool_total,
+	double cool_total,
 		heat_total;
 
 	DEBUG_ENTRY( "CoolSave()" );
 
 	/* cannot do one-time init since thermal.ncltot can change */
 	vector<long>index(thermal.ncltot);
-	vector<realnum>csav(thermal.ncltot), 
+	vector<double>csav(thermal.ncltot), 
 		sgnsav(thermal.ncltot);
 
 	cool_total = thermal.ctot;
@@ -55,11 +55,6 @@ void CoolSave(FILE * io, const char chJob[])
 	}
 #	endif
 
-	/* cset will be weakest cooling to consider
-	 * WeakHeatCool set with 'set weakheatcool' command
-	 * default is 0.05 */
-	cset = cool_total*save.WeakHeatCool;
-
 	/* first find all strong lines, both + and - sign */
 	for( i=0; i < thermal.ncltot; i++ )
 	{
@@ -70,8 +65,8 @@ void CoolSave(FILE * io, const char chJob[])
 			continue;
 		}
 
-		if( cool_total>SMALLFLOAT )
-			csav[i] = (realnum)( safe_div( MAX2(thermal.cooling[i],thermal.heatnt[i]), cool_total, 0. ));
+		if( cool_total > 0. )
+			csav[i] = safe_div( MAX2(thermal.cooling[i],thermal.heatnt[i]), cool_total, 0. );
 		else
 			csav[i] = 0.;
 		/* save sign to remember if heating or cooling line */
@@ -87,21 +82,10 @@ void CoolSave(FILE * io, const char chJob[])
 
 	ip = thermal.ncltot;
 
-	/* order strongest to weakest */
-	/* now sort by decreasing importance */
-	/*spsort netlib routine to sort array returning sorted indices */
-	spsort(
-		  /* input array to be sorted */
-		  &csav[0], 
-		  /* number of values in x */
-		  ip, 
-		  /* permutation output array */
-		  &index[0], 
-		  /* flag saying what to do - 1 sorts into increasing order, not changing
-		   * the original routine */
-		  -1, 
-		  /* error condition, should be 0 */
-		  &nFail);
+	// Sort by the double-precision magnitudes; retain the original order of ties.
+	std::iota(index.begin(), index.end(), 0L);
+	std::stable_sort(index.begin(), index.end(),
+		[&csav](long a, long b) { return csav[a] > csav[b]; });
 
 	/* warn if tcovergence failure occurred */
 	if( !conv.lgConvTemp )
@@ -261,11 +245,11 @@ void CoolSave(FILE * io, const char chJob[])
 		/* now print the coolants 
 		 * keep sign of coolant, for strong negative cooling 
 		 * order is ion, wavelength, fraction of total */
-		for( is=0; is < ip; is++ )
+		for( is=0; cool_total > 0. && is < ip; is++ )
 		{
-			if(is > 4 && (thermal.cooling[index[is]] < cset && thermal.heatnt[index[is]] < cset))
+			if( is > 4 && csav[index[is]] < save.WeakHeatCool )
 				break;
-			fprintf( io, "\t%s %.1f\t%.7f", 
+			fprintf( io, "\t%s %.1f\t%.9e", 
 					 thermal.chClntLab[index[is]], 
 					 thermal.collam[index[is]], 
 					 sign(csav[index[is]],sgnsav[index[is]]) );

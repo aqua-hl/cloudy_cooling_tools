@@ -1,5 +1,6 @@
 /* This file is part of Cloudy and is copyright (C)1978-2025 by Gary J. Ferland and
  * others.  For conditions of distribution and use see copyright notice in license.txt */
+// Modified for HM12 production. See hm12_production/README.md.
 /*iso_cool compute net cooling due to species in iso-sequences */
 #include "cddefines.h"
 #include "hydrogenic.h"
@@ -771,8 +772,8 @@ STATIC void iso_rad_rec_cooling_discrete( const long ipISO, const long nelem )
 {
 	DEBUG_ENTRY( "iso_rad_rec_cooling_discrete()" );
 	
-	if( fp_equal( phycon.te, iso_ctrl.RRC_TeUsed[ipISO][nelem] ) && conv.nTotalIoniz )
-		return;
+	// The stock early return for an unchanged temperature is removed: IterRestart zeroes
+	// RadRecCoolCoef without clearing RRC_TeUsed, which drops this cooling after iteration 1.
 
 	iso_ctrl.RRC_TeUsed[ipISO][nelem] = phycon.te;
 
